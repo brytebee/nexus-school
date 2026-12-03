@@ -1068,6 +1068,29 @@ async function pullOnlineAdmissions() {
   return { ok: true, ingested: ackIds.length };
 }
 
+function parseUtcMs(val) {
+  if (!val || typeof val !== 'string') return NaN;
+  const trimmed = val.trim();
+  if (!trimmed) return NaN;
+  const isoLike = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)
+    ? trimmed.replace(' ', 'T') + 'Z'
+    : trimmed;
+  const ms = new Date(isoLike).getTime();
+  return Number.isNaN(ms) ? NaN : ms;
+}
+
+function getMaxDeptUpdatedAtIso(deptRows) {
+  if (!Array.isArray(deptRows) || deptRows.length === 0) return null;
+  let maxMs = NaN;
+  for (const d of deptRows) {
+    const ms = parseUtcMs(d?.updated_at || d?.updatedAt);
+    if (!Number.isNaN(ms) && (Number.isNaN(maxMs) || ms > maxMs)) {
+      maxMs = ms;
+    }
+  }
+  return Number.isNaN(maxMs) ? null : new Date(maxMs).toISOString();
+}
+
 /**
  * 2c. Outbound Push Classes to Website: Pushes authoritative class hierarchy and arms
  * to the connected school website so public applicants choose from exact school classes.
@@ -1155,28 +1178,9 @@ async function pushClassesToWebsite() {
 
     let deptMgrs = [];
     let departmentsUpdatedAt = null;
-    const parseUtcMs = (val) => {
-      if (!val || typeof val !== 'string') return NaN;
-      const trimmed = val.trim();
-      if (!trimmed) return NaN;
-      const isoLike = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)
-        ? trimmed.replace(' ', 'T') + 'Z'
-        : trimmed;
-      const ms = new Date(isoLike).getTime();
-      return Number.isNaN(ms) ? NaN : ms;
-    };
     try {
       deptMgrs = db.prepare("SELECT * FROM department_managers ORDER BY id ASC").all() || [];
-      let maxDeptMs = NaN;
-      for (const d of deptMgrs) {
-        const ms = parseUtcMs(d.updated_at);
-        if (!Number.isNaN(ms) && (Number.isNaN(maxDeptMs) || ms > maxDeptMs)) {
-          maxDeptMs = ms;
-        }
-      }
-      if (!Number.isNaN(maxDeptMs)) {
-        departmentsUpdatedAt = new Date(maxDeptMs).toISOString();
-      }
+      departmentsUpdatedAt = getMaxDeptUpdatedAtIso(deptMgrs);
     } catch (_) {}
 
     let globalGradingConfig = null;
@@ -2031,26 +2035,15 @@ async function pullStaffGradesFromWebsite() {
     // ── 5c. Reconcile department_managers (Section Results & Grading Configs) ─
     if (Array.isArray(data.departments) && data.departments.length > 0) {
       try {
-        const parseDeptMs = (val) => {
-          if (!val || typeof val !== 'string') return NaN;
-          const trimmed = val.trim();
-          if (!trimmed) return NaN;
-          const isoLike = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)
-            ? trimmed.replace(' ', 'T') + 'Z'
-            : trimmed;
-          const ms = new Date(isoLike).getTime();
-          return Number.isNaN(ms) ? NaN : ms;
-        };
-
         const localDepts = db.prepare("SELECT id, section_name, updated_at FROM department_managers").all() || [];
         let maxLocalDeptMs = NaN;
         for (const ld of localDepts) {
-          const ms = parseDeptMs(ld.updated_at);
+          const ms = parseUtcMs(ld.updated_at);
           if (!Number.isNaN(ms) && (Number.isNaN(maxLocalDeptMs) || ms > maxLocalDeptMs)) {
             maxLocalDeptMs = ms;
           }
         }
-        const cloudDeptMs = parseDeptMs(data.departmentsUpdatedAt);
+        const cloudDeptMs = parseUtcMs(data.departmentsUpdatedAt);
         const shouldPullDepts =
           localDepts.length === 0 ||
           (!Number.isNaN(cloudDeptMs) && (Number.isNaN(maxLocalDeptMs) || cloudDeptMs > maxLocalDeptMs));
@@ -2190,8 +2183,10 @@ async function gatherSyncPackage() {
 
   // 1b. Educational Departments & Section Managers
   let departments = [];
+  let departmentsUpdatedAt = null;
   try {
     const deptRows = db.prepare("SELECT * FROM department_managers ORDER BY id ASC").all() || [];
+    departmentsUpdatedAt = getMaxDeptUpdatedAtIso(deptRows);
     departments = deptRows.map((r) => {
       let prefixes = [];
       try {
@@ -2219,6 +2214,7 @@ async function gatherSyncPackage() {
         managerName: (r.manager_name || '').trim(),
         signBase64: r.sign_base64 || null,
         gradingScale,
+        updatedAt: r.updated_at || null,
       };
     }).filter((d) => Boolean(d.sectionName));
   } catch (err) {
@@ -2524,6 +2520,7 @@ async function gatherSyncPackage() {
         globalGradingConfig,
       },
       departments,
+      ...(departmentsUpdatedAt ? { departmentsUpdatedAt } : {}),
       branding,
       calendar,
       fees,
@@ -2673,7 +2670,7 @@ function initSyncWorker(mainWindow) {
   mainWindowRef = mainWindow;
 }
 
-function startSyncSchedule(intervalMs = 5 * 60 * 1000) {
+function startSyncSchedule(intervalMs = 2 * 60 * 1000) {
   const db = database.getDb();
   if (!isCloudEnabled(db)) {
     console.log("[Sync Worker] Cloud Pulse is disabled — sync schedule not started.");
