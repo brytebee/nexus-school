@@ -1,7 +1,8 @@
 "use strict";
 
-const { database } = require("@nexus/engine");
+const { database, gradingConfigResolver } = require("@nexus/engine");
 const { getMatchableDigits } = require("./phone-utils");
+const { normalizeAttendanceStatus } = require("./attendance-monitoring");
 const path = require("path");
 const crypto = require("crypto");
 
@@ -242,14 +243,16 @@ async function pushSchoolDelta() {
       if (!attRows || attRows.length === 0) {
         try {
           const saRow = db.prepare(`
-            SELECT times_present, times_opened
+            SELECT days_attended, total_days
             FROM student_attendance
-            WHERE student_id = ? AND academic_session = ? AND term = ?
+            WHERE student_id = ?
+              AND LOWER(TRIM(COALESCE(academic_session, ''))) = LOWER(TRIM(?))
+              AND LOWER(TRIM(COALESCE(term, ''))) = LOWER(TRIM(?))
           `).get(st.id, termConfig.academic_session, termConfig.term);
-          if (saRow && saRow.times_opened > 0) {
+          if (saRow && Number(saRow.total_days || 0) > 0) {
             attendanceStats = {
-              present: Number(saRow.times_present || 0),
-              total: Number(saRow.times_opened || 0),
+              present: Number(saRow.days_attended || 0),
+              total: Number(saRow.total_days || 0),
               absent_dates: []
             };
           }
@@ -258,8 +261,13 @@ async function pushSchoolDelta() {
 
       if (attRows && attRows.length > 0) {
         const total = attRows.length;
-        const present = attRows.filter(r => r.status === "Present" || r.status === "Late").length;
-        const absentDates = attRows.filter(r => r.status === "Absent").map(r => r.date);
+        const present = attRows.filter(r => {
+          const s = String(r.status || "").trim().toLowerCase();
+          return s === "present" || s === "late";
+        }).length;
+        const absentDates = attRows
+          .filter(r => String(r.status || "").trim().toLowerCase() === "absent")
+          .map(r => r.date);
         attendanceStats = { present, total, absent_dates: absentDates };
       }
     } catch (_) {}
@@ -445,7 +453,9 @@ async function pushSchoolDelta() {
         school_name: schoolName,
         school_address: schoolAddress,
         school_phone: schoolPhone,
-        school_logo: schoolLogo
+        school_logo: schoolLogo,
+        active_academic_session: termConfig.academic_session,
+        active_term: termConfig.term
       }
     })
   });
@@ -466,16 +476,7 @@ async function pushSchoolDelta() {
     } catch (_) {}
   }
 
-  if (json.features) {
-    try {
-      db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('feature_results_dispatch', ?)").run(json.features.results_dispatch_active ? '1' : '0');
-      if (mainWindowRef && !mainWindowRef.isDestroyed()) {
-        mainWindowRef.webContents.send('feature-flags-updated', json.features);
-      }
-    } catch (fErr) {
-      console.warn("[Sync Worker] Failed to persist feature flags on push:", fErr.message);
-    }
-  }
+  persistSyncedFeatureFlags(db, json.features, "push");
 
   return { ok: true, count: studentPayload.length, synced_at: json.synced_at };
 }
@@ -484,6 +485,21 @@ async function pushSchoolDelta() {
  * 2. Inbound Pull: Retrieves settled cloud events (Paystack settlements)
  * and reconciles local SQLite tables
  */
+function persistSyncedFeatureFlags(db, features, sourceLabel) {
+  if (!features) return;
+  try {
+    db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('feature_results_dispatch', ?)").run(features.results_dispatch_active ? '1' : '0');
+    db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('feature_pulse_free_quota', ?)").run(String(Number(features.pulse_free_quota || 0)));
+    db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('feature_pulse_free_session', ?)").run(features.pulse_free_session || '');
+    db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('feature_pulse_free_term', ?)").run(features.pulse_free_term || '');
+    if (mainWindowRef && !mainWindowRef.isDestroyed()) {
+      mainWindowRef.webContents.send('feature-flags-updated', features);
+    }
+  } catch (fErr) {
+    console.warn(`[Sync Worker] Failed to persist feature flags on ${sourceLabel}:`, fErr.message);
+  }
+}
+
 async function pullPendingSyncEvents() {
   const db = database.getDb();
   const schoolId = getSchoolId(db);
@@ -502,16 +518,7 @@ async function pullPendingSyncEvents() {
     throw new Error(json.error || `Sync pull failed with HTTP ${response.status}`);
   }
 
-  if (json.features) {
-    try {
-      db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('feature_results_dispatch', ?)").run(json.features.results_dispatch_active ? '1' : '0');
-      if (mainWindowRef && !mainWindowRef.isDestroyed()) {
-        mainWindowRef.webContents.send('feature-flags-updated', json.features);
-      }
-    } catch (fErr) {
-      console.warn("[Sync Worker] Failed to persist feature flags on pull:", fErr.message);
-    }
-  }
+  persistSyncedFeatureFlags(db, json.features, "pull");
 
   const events = json.events || [];
   const ackIds = [];
@@ -810,10 +817,20 @@ async function pullOnlineAdmissions() {
         // Resolve student ID
         let existing = null;
         if (cand.admissionNo) {
-          existing = db.prepare("SELECT id FROM students WHERE admission_no = ? LIMIT 1").get(cand.admissionNo);
+          existing = db.prepare("SELECT id, gender, class_name, class_arm FROM students WHERE admission_no = ? LIMIT 1").get(cand.admissionNo);
         }
         if (!existing && cand.studentName && cand.parentPhone) {
-          existing = db.prepare("SELECT id FROM students WHERE name = ? AND parent_phone = ? LIMIT 1").get(cand.studentName, cand.parentPhone);
+          existing = db.prepare("SELECT id, gender, class_name, class_arm FROM students WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) AND parent_phone = ? LIMIT 1").get(cand.studentName, cand.parentPhone);
+        }
+        if (!existing && cand.studentName && cand.parentPhone) {
+          const targetDigits = getMatchableDigits(cand.parentPhone);
+          if (targetDigits && targetDigits.length >= 7) {
+            const nameMatches = db.prepare("SELECT id, gender, class_name, class_arm, parent_phone, parent_phone_2 FROM students WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))").all(cand.studentName);
+            existing = nameMatches.find((row) =>
+              getMatchableDigits(row.parent_phone) === targetDigits ||
+              getMatchableDigits(row.parent_phone_2) === targetDigits
+            ) || null;
+          }
         }
 
         const studentId = existing
@@ -839,9 +856,17 @@ async function pullOnlineAdmissions() {
           }
         }
 
+        if (existing && (!incomingClassName || incomingClassName === 'Enrolled')) {
+          incomingClassName = existing.class_name || incomingClassName;
+        }
+        if (existing && !incomingClassArm && existing.class_arm) {
+          incomingClassArm = existing.class_arm;
+        }
+
         let incomingGender = (cand.gender || "").trim();
         if (incomingGender) {
-          incomingGender = incomingGender.toUpperCase().startsWith("F") ? "Female" : "Male";
+          const upperG = incomingGender.toUpperCase();
+          incomingGender = upperG.startsWith("F") ? "Female" : upperG.startsWith("M") ? "Male" : "";
         }
 
         // Insert or update student
@@ -862,9 +887,9 @@ async function pullOnlineAdmissions() {
             dob = COALESCE(NULLIF(excluded.dob, ''), students.dob),
             photo = COALESCE(excluded.photo, students.photo),
             parent_email = COALESCE(NULLIF(excluded.parent_email, ''), students.parent_email),
-            parent_phone = COALESCE(NULLIF(excluded.parent_phone, ''), students.parent_phone),
+            parent_phone = COALESCE(NULLIF(students.parent_phone, ''), excluded.parent_phone),
             parent_phone_2 = COALESCE(excluded.parent_phone_2, students.parent_phone_2),
-            parent_name = COALESCE(NULLIF(excluded.parent_name, ''), students.parent_name),
+            parent_name = COALESCE(NULLIF(NULLIF(excluded.parent_name, 'Parent / Guardian'), ''), students.parent_name),
             enrollment_status = 'active'
         `).run({
           id: studentId,
@@ -879,7 +904,7 @@ async function pullOnlineAdmissions() {
           parent_email: cand.parentEmail || "",
           parent_phone: cand.parentPhone || "",
           parent_phone_2: cand.parentPhone2 || null,
-          parent_name: cand.parentName || null,
+          parent_name: (cand.parentName && cand.parentName !== 'Parent / Guardian') ? cand.parentName : null,
           fee_status: cand.totalPaidKobo > 0 ? "cleared" : "owing",
           enrollment_status: "active",
         });
@@ -948,68 +973,72 @@ async function pullOnlineAdmissions() {
           }
         }
 
-        // Calculate and initialize student_fees (Total Billed from fee_structures)
-        const classCandidates = [
-          cand.classApplied,
-          `${cand.className || ''} ${cand.classArm || ''}`.trim(),
-          `${cand.className || ''}-${cand.classArm || ''}`.trim(),
-          cand.className,
-        ].filter(Boolean);
+        // Calculate and initialize student_fees only for newly enrolled online candidates or incoming fee payments
+        // (Avoid creating/modifying fee rows during parent profile/photo updates on existing desktop students.)
+        const hasNewPayments = Array.isArray(cand.feePayments) && cand.feePayments.length > 0;
+        if (!existing || hasNewPayments) {
+          const classCandidates = [
+            cand.classApplied,
+            `${cand.className || ''} ${cand.classArm || ''}`.trim(),
+            `${cand.className || ''}-${cand.classArm || ''}`.trim(),
+            cand.className,
+          ].filter(Boolean);
 
-        let classTotalBilled = 0;
-        const feeQuery = db.prepare(`
-          SELECT COALESCE(SUM(amount), 0) AS total FROM fee_structures
-          WHERE (UPPER(REPLACE(class_name, ' ', '')) = UPPER(REPLACE(?, ' ', '')))
-            AND (LOWER(TRIM(term)) IN ('all terms', 'all term') OR term = ?)
-        `);
+          let classTotalBilled = 0;
+          const feeQuery = db.prepare(`
+            SELECT COALESCE(SUM(amount), 0) AS total FROM fee_structures
+            WHERE (UPPER(REPLACE(class_name, ' ', '')) = UPPER(REPLACE(?, ' ', '')))
+              AND (LOWER(TRIM(term)) IN ('all terms', 'all term') OR term = ?)
+          `);
 
-        for (const cls of classCandidates) {
-          const row = feeQuery.get(cls, termConfig.term);
-          if (row && row.total > 0) {
-            classTotalBilled = row.total;
-            break;
-          }
-          if (cls.includes('-')) {
-            const baseCls = cls.split('-')[0].trim();
-            const baseRow = feeQuery.get(baseCls, termConfig.term);
-            if (baseRow && baseRow.total > 0) {
-              classTotalBilled = baseRow.total;
+          for (const cls of classCandidates) {
+            const row = feeQuery.get(cls, termConfig.term);
+            if (row && row.total > 0) {
+              classTotalBilled = row.total;
               break;
             }
+            if (cls.includes('-')) {
+              const baseCls = cls.split('-')[0].trim();
+              const baseRow = feeQuery.get(baseCls, termConfig.term);
+              if (baseRow && baseRow.total > 0) {
+                classTotalBilled = baseRow.total;
+                break;
+              }
+            }
           }
+
+          const existingFeeRow = db.prepare(`
+            SELECT COALESCE(total_billed, 0) AS total_billed FROM student_fees
+            WHERE student_id = ? AND academic_session = ? AND term = ?
+          `).get(studentId, termConfig.academic_session, termConfig.term);
+
+          const finalTotalBilled = (existingFeeRow && existingFeeRow.total_billed > 0)
+            ? existingFeeRow.total_billed
+            : classTotalBilled;
+
+          const totalPaidRow = db.prepare(`
+            SELECT COALESCE(SUM(amount), 0) AS total_paid FROM fee_transactions
+            WHERE student_id = ? AND academic_session = ? AND term = ?
+          `).get(studentId, termConfig.academic_session, termConfig.term);
+          const paidAmt = totalPaidRow?.total_paid || 0;
+
+          let feeStatus = "unpaid";
+          if (finalTotalBilled > 0 && paidAmt >= finalTotalBilled) {
+            feeStatus = "cleared";
+          } else if (paidAmt > 0) {
+            feeStatus = "partial";
+          }
+
+          db.prepare(`
+            INSERT INTO student_fees (student_id, academic_session, term, total_billed, total_paid, status, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(student_id, academic_session, term) DO UPDATE SET
+              total_billed = CASE WHEN student_fees.total_billed > 0 THEN student_fees.total_billed ELSE excluded.total_billed END,
+              total_paid   = excluded.total_paid,
+              status       = excluded.status,
+              updated_at   = datetime('now')
+          `).run(studentId, termConfig.academic_session, termConfig.term, finalTotalBilled, paidAmt, feeStatus);
         }
-
-        const existingFeeRow = db.prepare(`
-          SELECT COALESCE(total_billed, 0) AS total_billed FROM student_fees
-          WHERE student_id = ? AND academic_session = ? AND term = ?
-        `).get(studentId, termConfig.academic_session, termConfig.term);
-
-        const finalTotalBilled = (existingFeeRow && existingFeeRow.total_billed > 0)
-          ? existingFeeRow.total_billed
-          : classTotalBilled;
-
-        const totalPaidRow = db.prepare(`
-          SELECT COALESCE(SUM(amount), 0) AS total_paid FROM fee_transactions
-          WHERE student_id = ? AND academic_session = ? AND term = ?
-        `).get(studentId, termConfig.academic_session, termConfig.term);
-        const paidAmt = totalPaidRow?.total_paid || 0;
-
-        let feeStatus = "unpaid";
-        if (finalTotalBilled > 0 && paidAmt >= finalTotalBilled) {
-          feeStatus = "cleared";
-        } else if (paidAmt > 0) {
-          feeStatus = "partial";
-        }
-
-        db.prepare(`
-          INSERT INTO student_fees (student_id, academic_session, term, total_billed, total_paid, status, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
-          ON CONFLICT(student_id, academic_session, term) DO UPDATE SET
-            total_billed = CASE WHEN student_fees.total_billed > 0 THEN student_fees.total_billed ELSE excluded.total_billed END,
-            total_paid   = excluded.total_paid,
-            status       = excluded.status,
-            updated_at   = datetime('now')
-        `).run(studentId, termConfig.academic_session, termConfig.term, finalTotalBilled, paidAmt, feeStatus);
 
         ackIds.push(cand.id);
       })();
@@ -1125,8 +1154,49 @@ async function pushClassesToWebsite() {
     }
 
     let deptMgrs = [];
+    let departmentsUpdatedAt = null;
+    const parseUtcMs = (val) => {
+      if (!val || typeof val !== 'string') return NaN;
+      const trimmed = val.trim();
+      if (!trimmed) return NaN;
+      const isoLike = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)
+        ? trimmed.replace(' ', 'T') + 'Z'
+        : trimmed;
+      const ms = new Date(isoLike).getTime();
+      return Number.isNaN(ms) ? NaN : ms;
+    };
     try {
       deptMgrs = db.prepare("SELECT * FROM department_managers ORDER BY id ASC").all() || [];
+      let maxDeptMs = NaN;
+      for (const d of deptMgrs) {
+        const ms = parseUtcMs(d.updated_at);
+        if (!Number.isNaN(ms) && (Number.isNaN(maxDeptMs) || ms > maxDeptMs)) {
+          maxDeptMs = ms;
+        }
+      }
+      if (!Number.isNaN(maxDeptMs)) {
+        departmentsUpdatedAt = new Date(maxDeptMs).toISOString();
+      }
+    } catch (_) {}
+
+    let globalGradingConfig = null;
+    try {
+      const tcRow = db.prepare("SELECT grading_scale, attendance_score_weight, include_attendance_in_grades, show_attendance, show_position FROM school_term_config WHERE id = 1").get() || {};
+      if (gradingConfigResolver?.resolveSectionResultConfig) {
+        const eff = gradingConfigResolver.resolveSectionResultConfig({
+          className: '',
+          departmentManagers: [],
+          termConfig: tcRow,
+        });
+        globalGradingConfig = {
+          scale: eff.scale,
+          components: eff.components,
+          staffComponents: eff.staffComponents,
+          showPosition: eff.showPosition,
+          includeAttendanceInGrades: eff.includeAttendanceInGrades,
+          attendanceWeight: eff.attendanceWeight,
+        };
+      }
     } catch (_) {}
 
     let portalSlug = "";
@@ -1155,6 +1225,9 @@ async function pushClassesToWebsite() {
         hierarchy: hierarchyPayload,
         fullList: flatList,
         departmentManagers: deptMgrs,
+        ...(departmentsUpdatedAt ? { departmentsUpdatedAt } : {}),
+        globalGradingConfig,
+        defaultAssessmentComponents: globalGradingConfig?.components || undefined,
         source: "desktop_sync",
       }),
     });
@@ -1178,7 +1251,8 @@ async function pushClassesToWebsite() {
  * Pushes active teachers, allocations, and enrolled students roster to school-website.
  * Enables the online /staff portal to mirror local staff portal grading and attendance.
  */
-async function pushStaffRosterToWebsite() {
+async function pushStaffRosterToWebsite(options = {}) {
+  const { deletedStudentIds = [], deletedTeacherIds = [], force = false } = options || {};
   const db = database.getDb();
   const schoolId = getSchoolId(db);
   if (!schoolId) return { ok: false, reason: "no_school_id" };
@@ -1222,8 +1296,9 @@ async function pushStaffRosterToWebsite() {
       allocations = db.prepare("SELECT teacher_id, class_name, subject FROM teacher_allocations").all();
     } catch (_) {}
 
-    // 3. Gather active students
+    // 3. Gather active and soft-deactivated students
     let students = [];
+    let deactivatedStudentIds = [];
     try {
       students = db.prepare(`
         SELECT id, name, class_name,
@@ -1233,6 +1308,9 @@ async function pushStaffRosterToWebsite() {
         FROM students
         WHERE is_active = 1
       `).all();
+      deactivatedStudentIds = db.prepare(`
+        SELECT id FROM students WHERE COALESCE(is_active, 1) = 0
+      `).all().map(r => r.id).filter(Boolean);
     } catch (_) {}
 
     // 4. Gather custom subjects with grading_scope
@@ -1270,7 +1348,7 @@ async function pushStaffRosterToWebsite() {
       }
     } catch (_) {}
 
-    // 6. Gather desktop attendance (daily_attendance for cloud portal visibility)
+    // 6. Gather desktop attendance (daily_attendance + subject_attendance + scope for cloud portal visibility)
     let attendance = [];
     try {
       attendance = db.prepare(`
@@ -1281,7 +1359,25 @@ async function pushStaffRosterToWebsite() {
       `).all();
     } catch (_) {}
 
-    if (teachers.length === 0 && students.length === 0 && grades.length === 0) {
+    let subjectAttendance = [];
+    try {
+      subjectAttendance = db.prepare(`
+        SELECT student_id, subject_name, class_name, date, status, marked_by
+        FROM subject_attendance
+        ORDER BY date DESC
+        LIMIT 1000
+      `).all();
+    } catch (_) {}
+
+    let attendanceScope = "form_class_only";
+    try {
+      const scRow = db.prepare("SELECT value FROM system_settings WHERE key = 'teacher_attendance_scope'").get();
+      if (scRow?.value) attendanceScope = String(scRow.value).trim();
+    } catch (_) {}
+
+    const hasExplicitPurge = (Array.isArray(deletedStudentIds) && deletedStudentIds.length > 0) ||
+      (Array.isArray(deletedTeacherIds) && deletedTeacherIds.length > 0);
+    if (!force && !hasExplicitPurge && teachers.length === 0 && students.length === 0 && deactivatedStudentIds.length === 0 && grades.length === 0) {
       return { ok: true, skipped: true, reason: "no_staff_or_students" };
     }
 
@@ -1308,12 +1404,21 @@ async function pushStaffRosterToWebsite() {
         schoolCloudId: schoolId,
         slug: portalSlug,
         portal_slug: portalSlug,
+        attendanceScope,
+        fullTeacherRoster: true,
+        emptyTeacherRoster: teachers.length === 0,
+        deletedTeacherIds,
         teachers,
         allocations,
+        fullStudentRoster: true,
+        emptyStudentRoster: (students.length + deactivatedStudentIds.length) === 0,
+        deactivatedStudentIds,
+        deletedStudentIds,
         students,
         customSubjects,
         grades,
         attendance,
+        subjectAttendance,
       }),
     });
 
@@ -1497,6 +1602,7 @@ async function pullStaffGradesFromWebsite() {
     // ── 2. Reconcile daily_attendance (State Precedence Lattice) ────────────
     if (Array.isArray(data.attendance) && data.attendance.length > 0) {
       let upsertAttendance;
+      let syncStudentSummary;
       try {
         upsertAttendance = db.prepare(`
           INSERT INTO daily_attendance
@@ -1506,32 +1612,127 @@ async function pullStaffGradesFromWebsite() {
           DO UPDATE SET
             status                  = CASE
                                         -- State Precedence: Excused > Late > Present > Absent
-                                        WHEN status = 'Excused' AND excluded.status != 'Excused' THEN status
-                                        WHEN status = 'Late' AND excluded.status = 'Present' THEN status
+                                        WHEN LOWER(TRIM(status)) = 'excused' AND LOWER(TRIM(excluded.status)) != 'excused' THEN 'Excused'
+                                        WHEN LOWER(TRIM(status)) = 'late' AND LOWER(TRIM(excluded.status)) = 'present' THEN 'Late'
                                         ELSE excluded.status
                                       END,
-            class_name              = excluded.class_name,
+            class_name              = COALESCE(excluded.class_name, class_name),
+            academic_session        = CASE WHEN academic_session IS NULL OR TRIM(academic_session) = '' THEN COALESCE(excluded.academic_session, academic_session) ELSE academic_session END,
+            term                    = CASE WHEN term IS NULL OR TRIM(term) = '' THEN COALESCE(excluded.term, term) ELSE term END,
             recorded_by_teacher_id  = CASE WHEN excluded.recorded_by_teacher_id IS NOT NULL THEN excluded.recorded_by_teacher_id ELSE recorded_by_teacher_id END
+        `);
+
+        syncStudentSummary = db.prepare(`
+          INSERT INTO student_attendance (student_id, academic_session, term, total_days, days_attended)
+          SELECT student_id, academic_session, term,
+                 COUNT(*),
+                 SUM(CASE WHEN LOWER(TRIM(status)) IN ('present', 'late') THEN 1 ELSE 0 END)
+          FROM daily_attendance
+          WHERE student_id = ? AND academic_session = ? AND term = ?
+          GROUP BY student_id, academic_session, term
+          ON CONFLICT(student_id, academic_session, term) DO UPDATE SET
+            total_days = excluded.total_days,
+            days_attended = excluded.days_attended
         `);
       } catch (_) {}
 
       if (upsertAttendance) {
+        const termCfg = (() => {
+          try { return db.prepare('SELECT academic_session, term FROM school_term_config WHERE id = 1').get() || {}; }
+          catch (_) { return {}; }
+        })();
+
         const insertMany = db.transaction((rows) => {
+          const touchedSummaries = new Set();
           for (const a of rows) {
             try {
+              const sid = a.studentId || a.student_id;
+              const sess = a.academicSession || a.academic_session || termCfg.academic_session || '2025/2026';
+              const trm = a.term || termCfg.term || 'First Term';
+              const normStatus = normalizeAttendanceStatus(a.status, 'Absent');
               upsertAttendance.run(
-                a.studentId || a.student_id,
+                sid,
                 a.className || a.class_name || null,
                 a.date,
-                a.status,
-                a.academicSession || a.academic_session || null,
-                a.term || null,
-                a.markedBy || a.recorded_by_teacher_id || null
+                normStatus,
+                sess,
+                trm,
+                a.teacherId || a.recorded_by_teacher_id || a.markedBy || null
               );
-            } catch (_) {}
+              if (sid && sess && trm) touchedSummaries.add(`${sid}::${sess}::${trm}`);
+            } catch (attErr) {
+              const sid = a.studentId || a.student_id || 'unknown';
+              console.warn(`[Sync Worker] Skipped pulled daily_attendance for student ${sid}: ${attErr.message}`);
+              try {
+                db.prepare("INSERT INTO sync_warnings (device_id, teacher_id, student_id, mismatched_subject) VALUES (?, ?, ?, ?)")
+                  .run('CLOUD_PULL', a.teacherId || a.markedBy || 'website', String(sid), `attendance:${a.date}:${attErr.message}`);
+              } catch (_) {}
+            }
+          }
+          if (syncStudentSummary) {
+            for (const key of touchedSummaries) {
+              const [sid, sess, trm] = key.split('::');
+              try { syncStudentSummary.run(sid, sess, trm); } catch (_) {}
+            }
           }
         });
         insertMany(data.attendance);
+      }
+    }
+
+    // ── 2b. Reconcile subject_attendance (Inbound from Website Staff Portal) ─
+    if (Array.isArray(data.subjectAttendance) && data.subjectAttendance.length > 0) {
+      try {
+        const termCfg = db.prepare('SELECT academic_session, term FROM school_term_config WHERE id = 1').get() || {};
+        const checkSub = db.prepare(`SELECT status FROM subject_attendance WHERE student_id = ? AND subject_name = ? AND date = ?`);
+        const upsertSub = db.prepare(`
+          INSERT INTO subject_attendance (student_id, subject_name, class_name, date, status, marked_by)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(student_id, subject_name, date) DO UPDATE SET
+            status = excluded.status,
+            marked_by = COALESCE(excluded.marked_by, marked_by)
+        `);
+        const insertAgg = db.prepare(`
+          INSERT INTO subject_attendance_agg (student_id, subject_name, academic_session, term, total_classes, classes_attended)
+          VALUES (?, ?, ?, ?, 1, ?)
+          ON CONFLICT(student_id, subject_name, academic_session, term) DO UPDATE SET
+            total_classes = total_classes + 1,
+            classes_attended = classes_attended + excluded.classes_attended
+        `);
+        const adjustAgg = db.prepare(`
+          UPDATE subject_attendance_agg SET classes_attended = MAX(0, classes_attended + ?)
+          WHERE student_id = ? AND subject_name = ? AND academic_session = ? AND term = ?
+        `);
+
+        const insertSubjects = db.transaction((rows) => {
+          for (const sa of rows) {
+            try {
+              const sid = sa.studentId || sa.student_id;
+              const subj = sa.subjectName || sa.subject_name;
+              const cls = sa.className || sa.class_name || '';
+              const dt = sa.date;
+              if (!sid || !subj || !dt) continue;
+              const lowStatus = String(sa.status || 'absent').trim().toLowerCase();
+              const safeStatus = (lowStatus === 'present' || lowStatus === 'late' || lowStatus === 'absent') ? lowStatus : 'absent';
+              const sess = sa.academicSession || sa.academic_session || termCfg.academic_session || '2025/2026';
+              const trm = sa.term || termCfg.term || 'First Term';
+
+              const prev = checkSub.get(sid, subj, dt);
+              upsertSub.run(sid, subj, cls, dt, safeStatus, sa.markedBy || sa.marked_by || sa.teacherId || null);
+
+              const newAtt = (safeStatus === 'present' || safeStatus === 'late') ? 1 : 0;
+              if (!prev) {
+                insertAgg.run(sid, subj, sess, trm, newAtt);
+              } else {
+                const oldAtt = (String(prev.status || '').toLowerCase() === 'present' || String(prev.status || '').toLowerCase() === 'late') ? 1 : 0;
+                if (newAtt !== oldAtt) adjustAgg.run(newAtt - oldAtt, sid, subj, sess, trm);
+              }
+            } catch (_) {}
+          }
+        });
+        insertSubjects(data.subjectAttendance);
+      } catch (subPullErr) {
+        console.warn('[Sync Worker] Failed to reconcile subject_attendance:', subPullErr.message);
       }
     }
 
@@ -1566,7 +1767,14 @@ async function pullStaffGradesFromWebsite() {
                 r.passed ?? null,
                 incomingTime
               );
-            } catch (_) {}
+            } catch (ilsErr) {
+              const sid = r.studentId || r.student_id || 'unknown';
+              console.warn(`[Sync Worker] Skipped pulled ils_record for student ${sid}: ${ilsErr.message}`);
+              try {
+                db.prepare("INSERT INTO sync_warnings (device_id, teacher_id, student_id, mismatched_subject) VALUES (?, ?, ?, ?)")
+                  .run('CLOUD_PULL', 'website', String(sid), `ils:${r.subject}:${ilsErr.message}`);
+              } catch (_) {}
+            }
           }
         });
         insertMany(data.ilsGrades);
@@ -1604,20 +1812,59 @@ async function pullStaffGradesFromWebsite() {
       db.prepare('SELECT hierarchy_class FROM class_configs').all().map(r => r.hierarchy_class)
     );
 
+    // Snapshot local teacher timestamps and allocation counts BEFORE updating teachers
+    // so stale cloud allocations never wipe newer local Desktop edits.
+    const localTeacherTsMap = new Map();
+    try {
+      for (const lt of db.prepare('SELECT id, updated_at FROM teachers').all()) {
+        localTeacherTsMap.set(lt.id, lt.updated_at || '');
+      }
+    } catch (_) {}
+
+    const localAllocCountMap = new Map();
+    try {
+      for (const row of db.prepare('SELECT teacher_id, COUNT(*) AS cnt FROM teacher_allocations GROUP BY teacher_id').all()) {
+        localAllocCountMap.set(row.teacher_id, Number(row.cnt) || 0);
+      }
+    } catch (_) {}
+
+    const cloudTeacherUpdatedAtMap = new Map();
+
     if (Array.isArray(data.teachers) && data.teachers.length > 0) {
       let upsertTeacher;
       let upsertFormTeacher;
       try {
         upsertTeacher = db.prepare(`
-          INSERT INTO teachers (id, name, email, phone, is_active, password_hash, signature)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO teachers (id, name, email, phone, is_active, password_hash, signature, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
-            name = COALESCE(excluded.name, teachers.name),
-            email = COALESCE(excluded.email, teachers.email),
-            phone = COALESCE(excluded.phone, teachers.phone),
-            is_active = COALESCE(excluded.is_active, teachers.is_active),
+            name = CASE
+              WHEN excluded.updated_at IS NOT NULL AND (teachers.updated_at IS NULL OR teachers.updated_at = '' OR excluded.updated_at > teachers.updated_at)
+                THEN COALESCE(excluded.name, teachers.name)
+              ELSE teachers.name
+            END,
+            email = CASE
+              WHEN excluded.updated_at IS NOT NULL AND (teachers.updated_at IS NULL OR teachers.updated_at = '' OR excluded.updated_at > teachers.updated_at)
+                THEN COALESCE(excluded.email, teachers.email)
+              ELSE teachers.email
+            END,
+            phone = CASE
+              WHEN excluded.updated_at IS NOT NULL AND (teachers.updated_at IS NULL OR teachers.updated_at = '' OR excluded.updated_at > teachers.updated_at)
+                THEN COALESCE(excluded.phone, teachers.phone)
+              ELSE teachers.phone
+            END,
+            is_active = CASE
+              WHEN excluded.updated_at IS NOT NULL AND (teachers.updated_at IS NULL OR teachers.updated_at = '' OR excluded.updated_at > teachers.updated_at)
+                THEN COALESCE(excluded.is_active, teachers.is_active)
+              ELSE teachers.is_active
+            END,
             password_hash = CASE WHEN excluded.password_hash IS NOT NULL THEN excluded.password_hash ELSE teachers.password_hash END,
-            signature = CASE WHEN excluded.signature IS NOT NULL THEN excluded.signature ELSE teachers.signature END
+            signature = CASE WHEN excluded.signature IS NOT NULL THEN excluded.signature ELSE teachers.signature END,
+            updated_at = CASE
+              WHEN excluded.updated_at IS NOT NULL AND (teachers.updated_at IS NULL OR teachers.updated_at = '' OR excluded.updated_at > teachers.updated_at)
+                THEN excluded.updated_at
+              ELSE teachers.updated_at
+            END
         `);
       } catch (_) {}
 
@@ -1634,6 +1881,16 @@ async function pullStaffGradesFromWebsite() {
           for (const t of rows) {
             try {
               const teacherId = t.teacherId || t.id;
+              const cloudUpdatedAt = t.updatedAt || t.updated_at || null;
+              if (teacherId && cloudUpdatedAt) {
+                cloudTeacherUpdatedAtMap.set(teacherId, String(cloudUpdatedAt));
+              }
+
+              const localTs = localTeacherTsMap.get(teacherId);
+              const cloudMs = cloudUpdatedAt ? new Date(cloudUpdatedAt).getTime() : NaN;
+              const localMs = localTs ? new Date(localTs).getTime() : NaN;
+              const cloudIsNewer = !localTs || isNaN(localMs) || (!isNaN(cloudMs) && cloudMs > localMs);
+
               upsertTeacher.run(
                 teacherId,
                 t.name,
@@ -1641,11 +1898,12 @@ async function pullStaffGradesFromWebsite() {
                 t.phone || null,
                 t.isActive !== false ? 1 : 0,
                 t.passwordHash || null,
-                t.signature || null
+                t.signature || null,
+                cloudUpdatedAt
               );
 
               const hostClass = t.formClass || t.form_class;
-              if (hostClass && upsertFormTeacher) {
+              if (cloudIsNewer && hostClass && upsertFormTeacher) {
                 try {
                   upsertFormTeacher.run(hostClass, teacherId);
                 } catch (_) {}
@@ -1668,13 +1926,28 @@ async function pullStaffGradesFromWebsite() {
           }
         }
 
-        // Distinct teachers present in incoming allocations
-        const teacherIdsInAlloc = Array.from(new Set(validAllocRows.map(r => r.teacherId)));
+        // Distinct teachers present in incoming allocations, filtered by LWW timestamp guard
+        const candidateTeacherIds = Array.from(new Set(validAllocRows.map(r => r.teacherId)));
+        const teacherIdsToOverwrite = new Set();
 
-        if (teacherIdsInAlloc.length > 0) {
+        for (const tid of candidateTeacherIds) {
+          const localCount = localAllocCountMap.get(tid) || 0;
+          const localTs = localTeacherTsMap.get(tid);
+          const cloudTs = cloudTeacherUpdatedAtMap.get(tid);
+          const localMs = localTs ? new Date(localTs).getTime() : NaN;
+          const cloudMs = cloudTs ? new Date(cloudTs).getTime() : NaN;
+
+          if (localCount === 0) {
+            teacherIdsToOverwrite.add(tid);
+          } else if (!isNaN(cloudMs) && (isNaN(localMs) || cloudMs > localMs)) {
+            teacherIdsToOverwrite.add(tid);
+          }
+        }
+
+        if (teacherIdsToOverwrite.size > 0) {
           const syncAllocsTx = db.transaction(() => {
             const delAlloc = db.prepare('DELETE FROM teacher_allocations WHERE teacher_id = ?');
-            for (const tid of teacherIdsInAlloc) {
+            for (const tid of teacherIdsToOverwrite) {
               delAlloc.run(tid);
             }
             const insAlloc = db.prepare(`
@@ -1682,7 +1955,9 @@ async function pullStaffGradesFromWebsite() {
               VALUES (?, ?, ?)
             `);
             for (const a of validAllocRows) {
-              insAlloc.run(a.teacherId, a.className, a.subject);
+              if (teacherIdsToOverwrite.has(a.teacherId)) {
+                insAlloc.run(a.teacherId, a.className, a.subject);
+              }
             }
           });
           syncAllocsTx();
@@ -1750,6 +2025,76 @@ async function pullStaffGradesFromWebsite() {
         })();
       } catch (domainErr) {
         console.warn('[Sync Worker] Failed to reconcile student_domains:', domainErr.message);
+      }
+    }
+
+    // ── 5c. Reconcile department_managers (Section Results & Grading Configs) ─
+    if (Array.isArray(data.departments) && data.departments.length > 0) {
+      try {
+        const parseDeptMs = (val) => {
+          if (!val || typeof val !== 'string') return NaN;
+          const trimmed = val.trim();
+          if (!trimmed) return NaN;
+          const isoLike = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)
+            ? trimmed.replace(' ', 'T') + 'Z'
+            : trimmed;
+          const ms = new Date(isoLike).getTime();
+          return Number.isNaN(ms) ? NaN : ms;
+        };
+
+        const localDepts = db.prepare("SELECT id, section_name, updated_at FROM department_managers").all() || [];
+        let maxLocalDeptMs = NaN;
+        for (const ld of localDepts) {
+          const ms = parseDeptMs(ld.updated_at);
+          if (!Number.isNaN(ms) && (Number.isNaN(maxLocalDeptMs) || ms > maxLocalDeptMs)) {
+            maxLocalDeptMs = ms;
+          }
+        }
+        const cloudDeptMs = parseDeptMs(data.departmentsUpdatedAt);
+        const shouldPullDepts =
+          localDepts.length === 0 ||
+          (!Number.isNaN(cloudDeptMs) && (Number.isNaN(maxLocalDeptMs) || cloudDeptMs > maxLocalDeptMs));
+
+        if (shouldPullDepts) {
+          const cloudDeptIso = !Number.isNaN(cloudDeptMs)
+            ? new Date(cloudDeptMs).toISOString()
+            : new Date().toISOString();
+          const upsertDept = db.prepare(`
+            INSERT INTO department_managers (section_name, class_prefixes, manager_title, manager_name, sign_base64, grading_scale, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(section_name) DO UPDATE SET
+              class_prefixes = excluded.class_prefixes,
+              manager_title  = excluded.manager_title,
+              manager_name   = excluded.manager_name,
+              sign_base64    = COALESCE(excluded.sign_base64, department_managers.sign_base64),
+              grading_scale  = excluded.grading_scale,
+              updated_at     = excluded.updated_at
+          `);
+          db.transaction(() => {
+            for (const d of data.departments) {
+              const secName = String(d.sectionName || d.section_name || '').trim();
+              if (!secName) continue;
+              const prefixesArr = Array.isArray(d.classPrefixes || d.class_prefixes)
+                ? (d.classPrefixes || d.class_prefixes)
+                : [];
+              const rawScale = d.gradingScale !== undefined ? d.gradingScale : d.grading_scale;
+              const scaleStr = rawScale
+                ? (typeof rawScale === 'string' ? rawScale : JSON.stringify(rawScale))
+                : null;
+              upsertDept.run(
+                secName,
+                JSON.stringify(prefixesArr),
+                String(d.managerTitle || d.manager_title || 'Section Head').trim(),
+                String(d.managerName || d.manager_name || '').trim(),
+                d.signBase64 || d.sign_base64 || null,
+                scaleStr,
+                cloudDeptIso
+              );
+            }
+          })();
+        }
+      } catch (deptErr) {
+        console.warn('[Sync Worker] Failed to reconcile department_managers:', deptErr.message);
       }
     }
 
@@ -2147,6 +2492,26 @@ async function gatherSyncPackage() {
     console.error("[Sync Worker] Error gathering extras for sync:", err);
   }
 
+  let globalGradingConfig = null;
+  try {
+    const tcRow = db.prepare("SELECT grading_scale, attendance_score_weight, include_attendance_in_grades, show_attendance, show_position FROM school_term_config WHERE id = 1").get() || {};
+    if (gradingConfigResolver?.resolveSectionResultConfig) {
+      const eff = gradingConfigResolver.resolveSectionResultConfig({
+        className: '',
+        departmentManagers: [],
+        termConfig: tcRow,
+      });
+      globalGradingConfig = {
+        scale: eff.scale,
+        components: eff.components,
+        staffComponents: eff.staffComponents,
+        showPosition: eff.showPosition,
+        includeAttendanceInGrades: eff.includeAttendanceInGrades,
+        attendanceWeight: eff.attendanceWeight,
+      };
+    }
+  } catch (_) {}
+
   return {
     ok: true,
     schoolCloudId: schoolId,
@@ -2155,6 +2520,8 @@ async function gatherSyncPackage() {
       classes: {
         hierarchy: hierarchyPayload,
         fullList: flatList,
+        defaultAssessmentComponents: globalGradingConfig?.components || undefined,
+        globalGradingConfig,
       },
       departments,
       branding,
@@ -2257,18 +2624,19 @@ async function performSyncCycle() {
       console.warn("[Sync Worker] Classes push error (non-fatal):", clsErr.message);
     }
 
-    // 2c. Inbound cloud staff data pull: reconcile cloud passwords, grades, attendance, ILS, and grading scopes into SQLite first
-    try {
-      await pullStaffGradesFromWebsite();
-    } catch (pullErr) {
-      console.warn("[Sync Worker] Staff data pull error (non-fatal):", pullErr.message);
-    }
-
-    // 2d. Outbound staff & student roster sync: push teachers, allocations, and students to website
+    // 2c. Outbound staff & student roster sync FIRST: push local teachers, allocations, and students to website
+    //     so newer Desktop edits are persisted before pulling cloud updates.
     try {
       await pushStaffRosterToWebsite();
     } catch (staffErr) {
       console.warn("[Sync Worker] Staff roster push error (non-fatal):", staffErr.message);
+    }
+
+    // 2d. Inbound cloud staff data pull SECOND: reconcile cloud passwords, grades, attendance, ILS, and grading scopes into SQLite
+    try {
+      await pullStaffGradesFromWebsite();
+    } catch (pullErr) {
+      console.warn("[Sync Worker] Staff data pull error (non-fatal):", pullErr.message);
     }
 
     // 3. Outbound push third: push fresh local state (including newly reconciled balances)

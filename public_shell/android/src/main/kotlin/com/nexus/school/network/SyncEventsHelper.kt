@@ -13,6 +13,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.util.UUID
+import org.json.JSONObject
 
 suspend fun saveGradeEvent(
     context: Context,
@@ -314,6 +315,74 @@ suspend fun saveAttendanceEvents(
             }
         } catch (e: Exception) {
             Log.e("NexusPulse", "Attendance UDP heartbeat failed.", e)
+        }
+    }
+}
+
+suspend fun saveSubjectAttendanceEvents(
+    context: Context,
+    className: String,
+    subjectName: String,
+    date: String,
+    records: Map<String, String>   // student_id → "Present" | "Absent" | "Late"
+) {
+    val identityManager = IdentityManager(context)
+    if (identityManager.isAttendanceLocked()) {
+        Log.w("SyncEventsHelper", "saveSubjectAttendanceEvents blocked: Mobile attendance is locked.")
+        return
+    }
+
+    val db = SyncDatabase.getDatabase(context)
+
+    val subjectEntities = records.map { (studentId, status) ->
+        com.nexus.school.data.SubjectAttendance(
+            student_id   = studentId,
+            subject_name = subjectName,
+            class_name   = className,
+            date         = date,
+            status       = status.trim().lowercase(),
+            is_synced    = false
+        )
+    }
+
+    db.studentDao().insertSubjectAttendanceRecords(subjectEntities)
+
+    records.forEach { (studentId, status) ->
+        val json = JSONObject().apply {
+            put("student_id", studentId)
+            put("subject_name", subjectName)
+            put("class_name", className)
+            put("date", date)
+            put("status", status.trim().lowercase())
+            put("source", "teacher")
+        }
+        val safeSubjectKey = subjectName.trim().uppercase().replace(Regex("[^A-Z0-9]+"), "_")
+        db.syncDao().insertEvent(
+            SyncEvent(
+                event_id   = "SUBJ_ATT_${studentId}_${safeSubjectKey}_$date",
+                event_type = "SUBJECT_ATTENDANCE_UPDATE",
+                payload    = json.toString(),
+                is_synced  = 0
+            )
+        )
+    }
+
+    withContext(Dispatchers.IO) {
+        try {
+            val serverInfo  = IdentityManager(context).getServerInfo() ?: return@withContext
+            val manager = IdentityManager(context)
+            val teacherName = manager.getTeacherName()
+            val msg = JSONObject().apply {
+                put("teacher", teacherName)
+                put("action", "Took $subjectName Attendance for $className ($date)")
+                put("event", "SUBJECT_ATTENDANCE_UPDATE")
+            }.toString()
+            DatagramSocket().use { socket ->
+                val bytes = msg.toByteArray()
+                socket.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(serverInfo.first), 3001))
+            }
+        } catch (e: Exception) {
+            Log.e("NexusPulse", "Subject Attendance UDP heartbeat failed.", e)
         }
     }
 }

@@ -772,6 +772,135 @@ export default function Classes() {
     }
   };
 
+  const handleDeleteClass = async (hierarchyClass: string) => {
+    const api = (window as any).electronAPI;
+    const Swal = (window as any).Swal;
+    if (!api?.classes?.inspectDependencies || !api?.classes?.delete || !Swal) return;
+
+    await requireSudo(
+      async () => {
+        try {
+          const inspectRes = await api.classes.inspectDependencies({ hierarchyClass });
+          if (!inspectRes?.success) {
+            Swal.fire({ icon: 'error', title: 'Inspection Failed', text: inspectRes?.error || 'Could not inspect class records.', background: '#0d1235', color: '#fff' });
+            return;
+          }
+
+          const counts = inspectRes.counts || {};
+          const totalDeps = counts.total || 0;
+          const otherClasses = (inspectRes.availableTargets && inspectRes.availableTargets.length > 0)
+            ? inspectRes.availableTargets
+            : configs.map((c: any) => c.hierarchy_class).filter((c: string) => c !== hierarchyClass);
+
+          if (totalDeps === 0) {
+            const confirmRes = await Swal.fire({
+              title: `<span style="color:#EF4444; font-size:18px; font-weight:700;">Delete "${hierarchyClass}"?</span>`,
+              html: '<p style="color:rgba(255,255,255,0.7); font-size:13px; line-height:1.6;">No students, scores, attendance logs, fee records, or teacher allocations are attached to this class. Deleting it will cleanly remove it from your local hierarchy and sync to the school website.</p>',
+              icon: 'warning',
+              showCancelButton: true,
+              confirmButtonText: 'Yes, Delete Class',
+              cancelButtonText: 'Cancel',
+              confirmButtonColor: '#EF4444',
+              cancelButtonColor: '#1a1a2e',
+              background: '#0d1235',
+              color: '#fff',
+            });
+            if (!confirmRes.isConfirmed) return;
+
+            const delRes = await api.classes.delete({ hierarchyClass });
+            if (delRes?.success) {
+              if (selectedClass?.hierarchy_class === hierarchyClass) {
+                setDrawerOpen(false);
+                setSelectedClass(null);
+              }
+              refresh();
+              fetchGlobalSettings();
+              api?.classes?.syncToWebsite?.().catch(() => {});
+              Swal.fire({ toast: true, position: 'top-end', icon: 'success', title: `Deleted "${hierarchyClass}"`, showConfirmButton: false, timer: 2500, background: '#0d1235', color: '#fff' });
+            } else {
+              Swal.fire({ icon: 'error', title: 'Delete Failed', text: delRes?.error || 'Failed to delete class', background: '#0d1235', color: '#fff' });
+            }
+            return;
+          }
+
+          if (otherClasses.length === 0) {
+            Swal.fire({
+              icon: 'warning',
+              title: 'Cannot Delete Only Class',
+              text: `"${hierarchyClass}" has ${totalDeps} linked record(s) and no other class exists to transfer them to.`,
+              background: '#0d1235',
+              color: '#fff',
+            });
+            return;
+          }
+
+          const depSummary = [
+            counts.students ? `${counts.students} student(s)` : null,
+            counts.studentRecords ? `${counts.studentRecords} score record(s)` : null,
+            counts.ilsRecords ? `${counts.ilsRecords} ILS PAC record(s)` : null,
+            counts.dailyAttendance || counts.subjectAttendance ? `${(counts.dailyAttendance || 0) + (counts.subjectAttendance || 0)} attendance row(s)` : null,
+            counts.teacherAllocations ? `${counts.teacherAllocations} teacher allocation(s)` : null,
+            counts.formTeachers ? `${counts.formTeachers} form teacher(s)` : null,
+            counts.feeStructures ? `${counts.feeStructures} fee structure(s)` : null,
+            counts.cbtExams ? `${counts.cbtExams} CBT exam(s)` : null,
+          ].filter(Boolean).join(', ');
+
+          const inputOptions: Record<string, string> = {};
+          otherClasses.forEach((cls: string) => {
+            inputOptions[cls] = cls;
+          });
+          const defaultTarget = otherClasses.find((cls: string) => hierarchyClass.toUpperCase().startsWith(cls.toUpperCase() + ' ')) || otherClasses[0];
+
+          const { value: transferToClass, isConfirmed } = await Swal.fire({
+            title: `<span style="color:#F59E0B; font-size:18px; font-weight:700;">"${hierarchyClass}" Has Linked Records</span>`,
+            html: `<p style="color:rgba(255,255,255,0.75); font-size:13px; line-height:1.5; margin-bottom:10px;">Found: <strong>${depSummary || `${totalDeps} linked record(s)`}</strong>.<br/>Select a destination class to move all records before deleting "${hierarchyClass}":</p>`,
+            input: 'select',
+            inputOptions,
+            inputValue: defaultTarget,
+            showCancelButton: true,
+            confirmButtonText: 'Transfer Records & Delete Class',
+            cancelButtonText: 'Cancel',
+            confirmButtonColor: '#EF4444',
+            cancelButtonColor: '#1a1a2e',
+            background: '#0d1235',
+            color: '#fff',
+            inputValidator: (val: string) => (!val ? 'Please choose a destination class' : undefined),
+          });
+          if (!isConfirmed || !transferToClass) return;
+
+          const delRes = await api.classes.delete({ hierarchyClass, targetClass: transferToClass });
+          if (delRes?.success) {
+            if (selectedClass?.hierarchy_class === hierarchyClass) {
+              setDrawerOpen(false);
+              setSelectedClass(null);
+            }
+            refresh();
+            fetchGlobalSettings();
+            api?.classes?.syncToWebsite?.().catch(() => {});
+            Swal.fire({
+              toast: true,
+              position: 'top-end',
+              icon: 'success',
+              title: `Transferred records to "${transferToClass}" and deleted "${hierarchyClass}"`,
+              showConfirmButton: false,
+              timer: 3500,
+              background: '#0d1235',
+              color: '#fff',
+            });
+          } else {
+            Swal.fire({ icon: 'error', title: 'Transfer & Delete Failed', text: delRes?.error || 'Could not delete class', background: '#0d1235', color: '#fff' });
+          }
+        } catch (err: any) {
+          Swal.fire({ icon: 'error', title: 'Delete Failed', text: err?.message || 'Unexpected error', background: '#0d1235', color: '#fff' });
+        }
+      },
+      `Authorise Class Deletion`,
+      `Verify Manager or Superadmin credentials to delete "${hierarchyClass}".`,
+      true,
+      5
+    );
+  };
+
   // Hierarchy reordering handlers
   const handleAddClassToHierarchy = () => {
     const val = newClassInput.trim();
@@ -1322,22 +1451,40 @@ export default function Classes() {
               }}
             >
               {/* Header block */}
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
                 <span style={{ fontSize: '16px', fontWeight: 700, color: '#00E5FF' }}>{c.hierarchy_class}</span>
-                <button 
-                  onClick={() => openClassDrawer(c)}
-                  style={{
-                    background: 'rgba(255,255,255,0.05)',
-                    border: 'none',
-                    borderRadius: '6px',
-                    padding: '4px 8px',
-                    fontSize: '11px',
-                    color: '#94a3b8',
-                    cursor: 'pointer'
-                  }}
-                >
-                  Manage ⚙️
-                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <button
+                    type="button"
+                    title={`Delete class "${c.hierarchy_class}"`}
+                    onClick={() => handleDeleteClass(c.hierarchy_class)}
+                    style={{
+                      background: 'rgba(239,68,68,0.12)',
+                      border: '1px solid rgba(239,68,68,0.28)',
+                      borderRadius: '6px',
+                      padding: '4px 7px',
+                      fontSize: '11px',
+                      color: '#f87171',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    🗑️
+                  </button>
+                  <button 
+                    onClick={() => openClassDrawer(c)}
+                    style={{
+                      background: 'rgba(255,255,255,0.05)',
+                      border: 'none',
+                      borderRadius: '6px',
+                      padding: '4px 8px',
+                      fontSize: '11px',
+                      color: '#94a3b8',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    Manage ⚙️
+                  </button>
+                </div>
               </div>
 
               {/* Card inputs */}
@@ -1666,7 +1813,7 @@ A Principal or Superadmin (Level 7+) must authorize this change.`;
                       style={{ width: '100%' }}
                     />
                     <p style={{ fontSize: '10px', color: '#f59e0b', margin: 0, padding: '8px 10px', background: 'rgba(245,158,11,0.08)', borderRadius: '6px', border: '1px solid rgba(245,158,11,0.25)', lineHeight: 1.5 }}>
-                      ⚠️ ILS mode: Score entry in Result Studio will show PAC inputs (Packs 1–{ilsPacCount}, pass ≥ 85). Report cards will use the ILS Landscape template. Class position ranking is suppressed.
+                      ⚠️ ILS mode: Score entry in Result Studio will show PAC inputs (Packs 1–{ilsPacCount}, pass ≥ 80). Report cards will use the ILS Landscape template. Class position ranking is suppressed.
                     </p>
 
                     {/* ── Editable PAC Column Labels ── */}
@@ -1937,6 +2084,31 @@ A Principal or Superadmin (Level 7+) must authorize this change.`;
                   )}
                 </div>
 
+              </div>
+
+              {/* Danger Zone: Delete Single Class */}
+              <div style={{ marginTop: '20px', padding: '14px', borderRadius: '8px', background: 'rgba(239,68,68,0.06)', border: '1px solid rgba(239,68,68,0.22)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <span style={{ fontSize: '11px', fontWeight: 700, color: '#f87171', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Danger Zone</span>
+                <p style={{ fontSize: '11px', color: '#94a3b8', margin: 0, lineHeight: 1.4 }}>
+                  Permanently remove "{selectedClass.hierarchy_class}". If students, scores, or allocations exist, you will be prompted to transfer them safely first.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => handleDeleteClass(selectedClass.hierarchy_class)}
+                  style={{
+                    alignSelf: 'flex-start',
+                    padding: '6px 12px',
+                    fontSize: '12px',
+                    fontWeight: 700,
+                    background: 'rgba(239,68,68,0.16)',
+                    color: '#fca5a5',
+                    border: '1px solid rgba(239,68,68,0.4)',
+                    borderRadius: '6px',
+                    cursor: 'pointer'
+                  }}
+                >
+                  🗑️ Delete Class "{selectedClass.hierarchy_class}"
+                </button>
               </div>
 
             </div>

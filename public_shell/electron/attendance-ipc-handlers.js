@@ -5,6 +5,12 @@
 'use strict';
 
 const { ipcMain } = require('electron');
+const {
+    getMonitorFilters,
+    getMonitoringDashboard,
+    getClassDailyMonitoring,
+    getSubjectAttendanceMonitoring,
+} = require('./attendance-monitoring');
 
 module.exports = function registerAttendanceHandlers(database, enqueueWhatsApp, getLicenseTier) {
     const db = () => database.getDb();
@@ -81,19 +87,59 @@ module.exports = function registerAttendanceHandlers(database, enqueueWhatsApp, 
     // ── Settings ──────────────────────────────────────────────────────────────
 
     ipcMain.handle('attendance:get-settings', () => {
-        const keys = ['enable_daily_attendance', 'enable_subject_attendance', 'truancy_escalation_flow'];
+        const keys = ['enable_daily_attendance', 'enable_subject_attendance', 'teacher_attendance_scope', 'truancy_escalation_flow'];
         const settings = {};
         for (const key of keys) settings[key] = getSetting(key);
         return { ok: true, settings };
     });
 
     ipcMain.handle('attendance:save-settings', (event, patch) => {
+        const allowedKeys = new Set(['enable_daily_attendance', 'enable_subject_attendance', 'teacher_attendance_scope', 'truancy_escalation_flow']);
         const stmt = db().prepare("INSERT INTO system_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value");
-        for (const [key, value] of Object.entries(patch)) {
+        for (const [key, value] of Object.entries(patch || {})) {
+            if (!allowedKeys.has(key)) continue;
             const valStr = typeof value === 'object' ? JSON.stringify(value) : String(value);
             stmt.run(key, valStr);
         }
         return { ok: true };
+    });
+
+    // ── Admin Compliance & Register Monitoring (Read-Only) ────────────────────
+
+    ipcMain.handle('attendance:get-monitor-filters', () => {
+        try {
+            return getMonitorFilters(db());
+        } catch (err) {
+            console.error('[Attendance] get-monitor-filters error:', err);
+            return { ok: false, error: err.message, classes: [], subjectsByClass: {} };
+        }
+    });
+
+    ipcMain.handle('attendance:get-monitoring-dashboard', (event, { date } = {}) => {
+        try {
+            return getMonitoringDashboard(db(), { date });
+        } catch (err) {
+            console.error('[Attendance] get-monitoring-dashboard error:', err);
+            return { ok: false, error: err.message };
+        }
+    });
+
+    ipcMain.handle('attendance:get-class-daily-monitoring', (event, { class_name, date }) => {
+        try {
+            return getClassDailyMonitoring(db(), { class_name, date });
+        } catch (err) {
+            console.error('[Attendance] get-class-daily-monitoring error:', err);
+            return { ok: false, error: err.message };
+        }
+    });
+
+    ipcMain.handle('attendance:get-subject-attendance-monitoring', (event, { class_name, subject_name, date }) => {
+        try {
+            return getSubjectAttendanceMonitoring(db(), { class_name, subject_name, date });
+        } catch (err) {
+            console.error('[Attendance] get-subject-attendance-monitoring error:', err);
+            return { ok: false, error: err.message };
+        }
     });
 
     // ── Subject Attendance ────────────────────────────────────────────────────
@@ -102,20 +148,32 @@ module.exports = function registerAttendanceHandlers(database, enqueueWhatsApp, 
         if (!isDiamond()) {
             return { ok: false, error: 'Diamond Tier Required' };
         }
+        if (!Array.isArray(records) || records.length === 0) {
+            return { ok: true };
+        }
         const database = db();
 
+        const checkExisting = database.prepare(`
+            SELECT status FROM subject_attendance
+            WHERE student_id = ? AND subject_name = ? AND date = ?
+        `);
         const insertRaw = database.prepare(`
             INSERT INTO subject_attendance (student_id, subject_name, class_name, date, status, marked_by)
             VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(student_id, subject_name, date) DO UPDATE SET status = excluded.status, marked_by = excluded.marked_by
         `);
-
-        const upsertAgg = database.prepare(`
+        const insertNewAgg = database.prepare(`
             INSERT INTO subject_attendance_agg (student_id, subject_name, academic_session, term, total_classes, classes_attended)
             VALUES (?, ?, ?, ?, 1, ?)
             ON CONFLICT(student_id, subject_name, academic_session, term) DO UPDATE SET
                 total_classes = total_classes + 1,
                 classes_attended = classes_attended + excluded.classes_attended
+        `);
+        const adjustExistingAgg = database.prepare(`
+            INSERT INTO subject_attendance_agg (student_id, subject_name, academic_session, term, total_classes, classes_attended)
+            VALUES (?, ?, ?, ?, 1, ?)
+            ON CONFLICT(student_id, subject_name, academic_session, term) DO UPDATE SET
+                classes_attended = MAX(0, classes_attended + ?)
         `);
 
         // Fetch student details for Guardian Shield
@@ -126,12 +184,25 @@ module.exports = function registerAttendanceHandlers(database, enqueueWhatsApp, 
 
         const tx = database.transaction((recs) => {
             for (const r of recs) {
-                insertRaw.run(r.student_id, subject_name, class_name, date, r.status, marked_by || 'Teacher');
-                const attended = (r.status === 'present' || r.status === 'late') ? 1 : 0;
-                upsertAgg.run(r.student_id, subject_name, session, term, attended);
+                const normStatus = String(r.status || 'absent').trim().toLowerCase();
+                const safeStatus = (normStatus === 'present' || normStatus === 'late' || normStatus === 'absent') ? normStatus : 'absent';
+                const prev = checkExisting.get(r.student_id, subject_name, date);
+                insertRaw.run(r.student_id, subject_name, class_name, date, safeStatus, marked_by || 'Teacher');
 
-                // Fire Guardian Shield if absent
-                if (r.status === 'absent') {
+                const newAttended = (safeStatus === 'present' || safeStatus === 'late') ? 1 : 0;
+                if (!prev) {
+                    insertNewAgg.run(r.student_id, subject_name, session, term, newAttended);
+                } else {
+                    const prevStatus = String(prev.status || '').trim().toLowerCase();
+                    const prevAttended = (prevStatus === 'present' || prevStatus === 'late') ? 1 : 0;
+                    const delta = newAttended - prevAttended;
+                    if (delta !== 0) {
+                        adjustExistingAgg.run(r.student_id, subject_name, session, term, newAttended, delta);
+                    }
+                }
+
+                // Fire Guardian Shield if newly absent or transitioned to absent
+                if (safeStatus === 'absent' && String(prev?.status || '').toLowerCase() !== 'absent') {
                     const student = studentMap[r.student_id];
                     if (student) guardianShieldAlert(student, 'subject_absence', { date, subject_name });
                 }

@@ -124,6 +124,11 @@ export function ResultStudio() {
   const [ilsMsg, setIlsMsg] = useState('');
   const [ilsStudentSummary, setIlsStudentSummary] = useState<any[]>([]);
   const [resultsDispatchActive, setResultsDispatchActive] = useState<boolean>(false);
+  const [pulseFreeQuotaInfo, setPulseFreeQuotaInfo] = useState<{
+    quota: number;
+    session: string | null;
+    term: string | null;
+  }>({ quota: 0, session: null, term: null });
 
   const skipZeroGrades = skipZeroGradesState;
   const skipUngraded = skipUngradedState;
@@ -260,21 +265,29 @@ export function ResultStudio() {
   useEffect(() => {
     fetchMetadata();
 
+    const applyFeatureFlags = (flags: any) => {
+      if (!flags) return;
+      if (typeof flags.results_dispatch_active === 'boolean') {
+        setResultsDispatchActive(flags.results_dispatch_active);
+      }
+      if (typeof flags.pulse_free_quota === 'number') {
+        setPulseFreeQuotaInfo({
+          quota:   flags.pulse_free_quota,
+          session: flags.pulse_free_session || null,
+          term:    flags.pulse_free_term || null,
+        });
+      }
+    };
+
     const api = (window as any).electronAPI;
     if (api?.flagsGet) {
-      api.flagsGet().then((res: any) => {
-        if (res && typeof res.results_dispatch_active === 'boolean') {
-          setResultsDispatchActive(res.results_dispatch_active);
-        }
-      }).catch((err: any) => console.warn('[ResultStudio] flagsGet failed:', err));
+      api.flagsGet()
+        .then(applyFeatureFlags)
+        .catch((err: any) => console.warn('[ResultStudio] flagsGet failed:', err));
     }
 
     if (api?.onFeatureFlagsUpdated) {
-      const unsub = api.onFeatureFlagsUpdated((flags: any) => {
-        if (flags && typeof flags.results_dispatch_active === 'boolean') {
-          setResultsDispatchActive(flags.results_dispatch_active);
-        }
-      });
+      const unsub = api.onFeatureFlagsUpdated(applyFeatureFlags);
       return () => {
         if (typeof unsub === 'function') unsub();
       };
@@ -866,7 +879,7 @@ export function ResultStudio() {
             remark = "No academic records for this term.";
           } else if (isILS) {
             // ILS-flavored teacher remarks based on PAC average
-            if (avg >= 85)
+            if (avg >= 80)
               remark = "An excellent PAC performance. Keep excelling!";
             else if (avg >= 70)
               remark = "A commendable PAC record. Keep pushing higher.";
@@ -885,7 +898,7 @@ export function ResultStudio() {
             princ = "No academic records.";
           } else if (isILS) {
             // ILS-flavored manager remarks
-            if (avg >= 85)
+            if (avg >= 80)
               princ = "Outstanding dedication to the ILS curriculum. Well done!";
             else if (avg >= 70)
               princ = "A satisfactory ILS term. Continue to strive for mastery.";
@@ -1248,7 +1261,7 @@ export function ResultStudio() {
               <div style={{ marginTop: '16px', border: '1px solid rgba(0,229,255,0.25)', borderRadius: '10px', overflow: 'hidden' }}>
                 <div style={{ background: 'rgba(0,229,255,0.08)', padding: '10px 14px', display: 'flex', alignItems: 'center', gap: '8px' }}>
                   <span style={{ fontSize: '13px', fontWeight: 700, color: '#00E5FF' }}>📚 ILS PAC Score Entry</span>
-                  <span style={{ fontSize: '10px', color: '#94a3b8', marginLeft: 'auto' }}>Pass ≥ 85</span>
+                  <span style={{ fontSize: '10px', color: '#94a3b8', marginLeft: 'auto' }}>Pass ≥ 80</span>
                 </div>
                 <div style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
                   {/* Student selector */}
@@ -1334,8 +1347,8 @@ export function ResultStudio() {
                         {Array.from({ length: ilsPacCount }, (_, i) => i + 1).map(pack => {
                           const val = ilsPacScores[pack] ?? '';
                           const num = parseFloat(val);
-                          const isPassed = val !== '' && !isNaN(num) && num >= 85;
-                          const isFailed = val !== '' && !isNaN(num) && num < 85;
+                          const isPassed = val !== '' && !isNaN(num) && num >= 80;
+                          const isFailed = val !== '' && !isNaN(num) && num < 80;
                           return (
                             <div key={pack} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                               <label style={{ fontSize: '10px', color: '#64748b', width: '42px', flexShrink: 0 }}>{ilsPacLabels[pack - 1]?.trim() || `P${pack}`}</label>
@@ -1770,6 +1783,25 @@ export function ResultStudio() {
                   <p style={{ fontSize: "11px", color: "var(--accent)", textTransform: "uppercase", letterSpacing: "1.5px", fontWeight: 700, margin: "0 0 12px 0" }}>
                     📤 Send Results to Parents (Nexus Pulse)
                   </p>
+                  {pulseFreeQuotaInfo.quota > 0 && (
+                    <div
+                      style={{
+                        marginBottom: "12px",
+                        padding: "8px 12px",
+                        borderRadius: "8px",
+                        fontSize: "11.5px",
+                        background: "rgba(16, 185, 129, 0.1)",
+                        border: "1px solid rgba(16, 185, 129, 0.25)",
+                        color: "#34d399",
+                      }}
+                    >
+                      🎟️ <strong>Nexus Pulse Free Quota Active:</strong> Every parent has{" "}
+                      <strong>{pulseFreeQuotaInfo.quota}</strong> complimentary WhatsApp result check
+                      {pulseFreeQuotaInfo.quota === 1 ? "" : "s"}
+                      {pulseFreeQuotaInfo.term ? ` for ${pulseFreeQuotaInfo.term}` : ""}
+                      {pulseFreeQuotaInfo.session ? ` (${pulseFreeQuotaInfo.session})` : ""}.
+                    </div>
+                  )}
                   <div style={{ display: "flex", gap: "16px", alignItems: "center", flexWrap: "wrap" }}>
                     <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer", fontSize: "12px" }}>
                       <input type="checkbox" checked={sendWA} onChange={e => setSendWA(e.target.checked)} style={{ width: "14px", height: "14px", accentColor: "var(--accent)" }} />

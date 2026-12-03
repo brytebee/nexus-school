@@ -572,6 +572,40 @@ class HandshakeActivity : AppCompatActivity() {
                                                         append("]")
                                                     }
                                                     identityManager.saveScoreComponents(scoreJson)
+                                                    result.section_score_components?.let { secPayload ->
+                                                        val secRoot = org.json.JSONObject()
+                                                        val defArr = org.json.JSONArray()
+                                                        secPayload.defaultComponents.forEach { c ->
+                                                            defArr.put(org.json.JSONObject().apply {
+                                                                put("key", c.key)
+                                                                put("label", c.label)
+                                                                put("max", c.max)
+                                                                if (c.auto != null) put("auto", c.auto)
+                                                            })
+                                                        }
+                                                        val secArr = org.json.JSONArray()
+                                                        secPayload.sections.forEach { s ->
+                                                            val sObj = org.json.JSONObject()
+                                                            sObj.put("section_name", s.section_name)
+                                                            val pArr = org.json.JSONArray()
+                                                            s.class_prefixes.forEach { pArr.put(it) }
+                                                            sObj.put("class_prefixes", pArr)
+                                                            val cArr = org.json.JSONArray()
+                                                            s.components.forEach { c ->
+                                                                cArr.put(org.json.JSONObject().apply {
+                                                                    put("key", c.key)
+                                                                    put("label", c.label)
+                                                                    put("max", c.max)
+                                                                    if (c.auto != null) put("auto", c.auto)
+                                                                })
+                                                            }
+                                                            sObj.put("components", cArr)
+                                                            secArr.put(sObj)
+                                                        }
+                                                        secRoot.put("defaultComponents", defArr)
+                                                        secRoot.put("sections", secArr)
+                                                        identityManager.saveSectionScoreComponentsJson(secRoot.toString())
+                                                    }
                                                     identityManager.saveFormClass(result.form_class)
                                                     startActivity(android.content.Intent(this@HandshakeActivity, AppLaunchActivity::class.java))
                                                     finish()

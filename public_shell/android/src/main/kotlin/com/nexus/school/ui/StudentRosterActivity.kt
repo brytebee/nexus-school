@@ -264,9 +264,12 @@ class StudentRosterActivity : AppCompatActivity() {
                                 verticalArrangement = Arrangement.spacedBy(12.dp),
                                 modifier = Modifier.padding(bottom = 24.dp)
                             ) {
-                                // Take Attendance FAB — visible if teacher can take attendance (form master or Any Taught Class policy)
-                                if (selectedTab != null &&
-                                    IdentityManager(this@StudentRosterActivity).canTakeAttendanceFor(selectedTab?.first ?: "")) {
+                                // Take Attendance FAB — visible ONLY for staff (daily form/taught class OR subject allocation)
+                                val currentTargetClass = selectedTab?.first ?: ""
+                                val currentTargetSubject = selectedTab?.second
+                                val canTakeDailyForTab = selectedTab != null && identityManager.canTakeAttendanceFor(currentTargetClass)
+                                val canTakeSubjectForTab = selectedTab != null && identityManager.canTakeSubjectAttendance(currentTargetSubject)
+                                if (selectedTab != null && (canTakeDailyForTab || canTakeSubjectForTab)) {
                                     FloatingActionButton(
                                         onClick = {
                                             if (isAttendanceLocked) {
@@ -276,24 +279,21 @@ class StudentRosterActivity : AppCompatActivity() {
                                                     android.widget.Toast.LENGTH_SHORT
                                                 ).show()
                                             } else {
-                                                val targetClass = selectedTab?.first ?: ""
-                                                val identity = IdentityManager(this@StudentRosterActivity)
-                                                if (!identity.canTakeAttendanceFor(targetClass)) {
-                                                    val formClass = identity.getFormClass()
-                                                    val msg = if (formClass != null) {
-                                                        "Attendance restricted: You are Form Master for $formClass only."
-                                                    } else {
-                                                        "Attendance restricted: School policy allows Form Masters only to take attendance."
-                                                    }
-                                                    android.widget.Toast.makeText(this@StudentRosterActivity, msg, android.widget.Toast.LENGTH_LONG).show()
-                                                } else {
-                                                    val intent = Intent(this@StudentRosterActivity, AttendanceActivity::class.java).apply {
-                                                        putExtra(AttendanceActivity.EXTRA_CLASS_NAME, targetClass)
-                                                        putExtra(AttendanceActivity.EXTRA_SCHOOL_NAME, schoolName)
-                                                        putExtra(AttendanceActivity.EXTRA_PRIMARY_COLOR, primaryColorHex)
-                                                    }
-                                                    startActivity(intent)
+                                                val classSubjectsForTab = ArrayList(
+                                                    tabs.filter { it.first == currentTargetClass }
+                                                        .map { it.second }
+                                                        .distinct()
+                                                        .sorted()
+                                                )
+                                                val intent = Intent(this@StudentRosterActivity, AttendanceActivity::class.java).apply {
+                                                    putExtra(AttendanceActivity.EXTRA_CLASS_NAME, currentTargetClass)
+                                                    putExtra(AttendanceActivity.EXTRA_SCHOOL_NAME, schoolName)
+                                                    putExtra(AttendanceActivity.EXTRA_PRIMARY_COLOR, primaryColorHex)
+                                                    putExtra(AttendanceActivity.EXTRA_SUBJECT_NAME, currentTargetSubject ?: "")
+                                                    putExtra(AttendanceActivity.EXTRA_CAN_TAKE_DAILY, canTakeDailyForTab)
+                                                    putStringArrayListExtra(AttendanceActivity.EXTRA_SUBJECTS, classSubjectsForTab)
                                                 }
+                                                startActivity(intent)
                                             }
                                         },
                                         containerColor = if (isAttendanceLocked) Color(0xFF757575) else Color(0xFF1B5E20),
@@ -553,7 +553,8 @@ class StudentRosterActivity : AppCompatActivity() {
                             ScoreComponent(key = "PAC_$i", label = lbl, max = 100)
                         }
                     } else {
-                        scoreComponents
+                        val secJson = identityMgr.resolveSectionScoreComponentsJson(student.class_name)
+                        if (secJson.isNotBlank()) parseScoreComponents(secJson) else scoreComponents
                     }
 
                     EditStudentRecordSheet(
@@ -1057,14 +1058,15 @@ fun FocusModePager(
                     identityManager.resolveArmCurriculum(student.class_name, student.class_arm)
                 }
 
-                val effectiveComponents = remember(armCurriculum, scoreComponents) {
+                val effectiveComponents = remember(armCurriculum, scoreComponents, student.class_name) {
                     if (armCurriculum.type == "ILS") {
                         (1..armCurriculum.pacCount).map { i ->
                             val lbl = armCurriculum.pacLabels.getOrNull(i - 1)?.ifBlank { null } ?: "P$i"
                             ScoreComponent(key = "PAC_$i", label = lbl, max = 100)
                         }
                     } else {
-                        scoreComponents
+                        val secJson = identityManager.resolveSectionScoreComponentsJson(student.class_name)
+                        if (secJson.isNotBlank()) parseScoreComponents(secJson) else scoreComponents
                     }
                 }
 
@@ -1271,7 +1273,7 @@ fun StudentFocusCard(
                 }
 
                 // Live total badge
-                val pacsPassed = if (isPacMode) scoreComponents.count { (compValues[it.key]?.toDoubleOrNull() ?: 0.0) >= 85.0 } else 0
+                val pacsPassed = if (isPacMode) scoreComponents.count { (compValues[it.key]?.toDoubleOrNull() ?: 0.0) >= 80.0 } else 0
                 val totalPacs = scoreComponents.size
 
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1282,7 +1284,7 @@ fun StudentFocusCard(
                             fontSize = 28.sp,
                             fontWeight = FontWeight.ExtraBold
                         )
-                        Text("/ $totalPacs PACs (≥85)", color = TextMuted, fontSize = 10.sp)
+                        Text("/ $totalPacs PACs (≥80)", color = TextMuted, fontSize = 10.sp)
                     } else {
                         Text(
                             if (total % 1.0 == 0.0) total.toInt().toString() else total.toString(),
@@ -1339,6 +1341,7 @@ fun StudentFocusCard(
                             maxScore    = comp.max,
                             value       = compValues[comp.key] ?: "",
                             enabled     = !isLocked,
+                            isPacMode   = isPacMode,
                             primaryColor = primaryColor,
                             onValueChange = { v ->
                                 if (v.isEmpty() || (v.toIntOrNull() != null && v.toInt() <= comp.max)) {
@@ -1419,13 +1422,21 @@ fun CompactGradeInputCard(
     maxScore: Int,
     value: String,
     enabled: Boolean = true,
+    isPacMode: Boolean = false,
     primaryColor: Color,
     onValueChange: (String) -> Unit
 ) {
+    val numericVal = value.toDoubleOrNull()
+    val pacStatusColor = when {
+        !isPacMode || value.isBlank() || numericVal == null -> null
+        numericVal >= 80.0 -> Color(0xFF22C55E)
+        else -> Color(0xFFEF4444)
+    }
+
     Column(modifier = modifier) {
         Text(
             text = "$label (Max $maxScore)",
-            color = TextMuted,
+            color = pacStatusColor ?: TextMuted,
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
@@ -1440,7 +1451,7 @@ fun CompactGradeInputCard(
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
             textStyle = TextStyle(
-                color = Color.White,
+                color = pacStatusColor ?: Color.White,
                 fontSize = 18.sp,
                 textAlign = TextAlign.Center,
                 fontWeight = FontWeight.ExtraBold
@@ -1453,11 +1464,11 @@ fun CompactGradeInputCard(
                 )
             },
             colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = primaryColor,
-                unfocusedBorderColor = GlassBorder,
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White,
-                cursorColor = primaryColor
+                focusedBorderColor = pacStatusColor ?: primaryColor,
+                unfocusedBorderColor = pacStatusColor?.copy(alpha = 0.7f) ?: GlassBorder,
+                focusedTextColor = pacStatusColor ?: Color.White,
+                unfocusedTextColor = pacStatusColor ?: Color.White,
+                cursorColor = pacStatusColor ?: primaryColor
             ),
             shape = RoundedCornerShape(10.dp)
         )

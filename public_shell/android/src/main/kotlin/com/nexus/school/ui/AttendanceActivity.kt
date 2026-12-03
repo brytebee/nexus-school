@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.sp
 import com.nexus.school.data.Student
 import com.nexus.school.data.SyncDatabase
 import com.nexus.school.network.saveAttendanceEvents
+import com.nexus.school.network.saveSubjectAttendanceEvents
 import com.nexus.school.security.IdentityManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -56,11 +57,11 @@ private val AttendanceStatus.color get() = when (this) {
     AttendanceStatus.LATE    -> Color(0xFFFFB300) // Amber
 }
 
-// Cycles Present → Absent → Late → Present
+// Cycles Absent → Present → Late → Absent (default unmarked = Absent)
 private fun AttendanceStatus.next() = when (this) {
-    AttendanceStatus.PRESENT -> AttendanceStatus.ABSENT
-    AttendanceStatus.ABSENT  -> AttendanceStatus.LATE
-    AttendanceStatus.LATE    -> AttendanceStatus.PRESENT
+    AttendanceStatus.ABSENT  -> AttendanceStatus.PRESENT
+    AttendanceStatus.PRESENT -> AttendanceStatus.LATE
+    AttendanceStatus.LATE    -> AttendanceStatus.ABSENT
 }
 
 // ─── Activity ─────────────────────────────────────────────────────────────────
@@ -72,6 +73,9 @@ class AttendanceActivity : AppCompatActivity() {
         val className       = intent.getStringExtra(EXTRA_CLASS_NAME) ?: ""
         val schoolName      = intent.getStringExtra(EXTRA_SCHOOL_NAME) ?: "Nexus School"
         val primaryColorHex = intent.getStringExtra(EXTRA_PRIMARY_COLOR) ?: "#1A237E"
+        val initialSubject  = intent.getStringExtra(EXTRA_SUBJECT_NAME) ?: ""
+        val canTakeDaily    = intent.getBooleanExtra(EXTRA_CAN_TAKE_DAILY, true)
+        val subjectOptions  = intent.getStringArrayListExtra(EXTRA_SUBJECTS) ?: arrayListOf()
         val primaryColor    = try {
             Color(android.graphics.Color.parseColor(primaryColorHex))
         } catch (e: Exception) { Color(0xFF1A237E) }
@@ -79,19 +83,25 @@ class AttendanceActivity : AppCompatActivity() {
         setContent {
             MaterialTheme {
                 AttendanceScreen(
-                    className    = className,
-                    schoolName   = schoolName,
-                    primaryColor = primaryColor,
-                    onClose      = { finish() }
+                    className      = className,
+                    schoolName     = schoolName,
+                    primaryColor   = primaryColor,
+                    initialSubject = initialSubject,
+                    canTakeDaily   = canTakeDaily,
+                    subjectOptions = subjectOptions,
+                    onClose        = { finish() }
                 )
             }
         }
     }
 
     companion object {
-        const val EXTRA_CLASS_NAME    = "class_name"
-        const val EXTRA_SCHOOL_NAME   = "school_name"
-        const val EXTRA_PRIMARY_COLOR = "primary_color"
+        const val EXTRA_CLASS_NAME      = "class_name"
+        const val EXTRA_SCHOOL_NAME     = "school_name"
+        const val EXTRA_PRIMARY_COLOR   = "primary_color"
+        const val EXTRA_SUBJECT_NAME    = "subject_name"
+        const val EXTRA_CAN_TAKE_DAILY  = "can_take_daily"
+        const val EXTRA_SUBJECTS        = "subjects_list"
     }
 }
 
@@ -101,52 +111,90 @@ private fun AttendanceScreen(
     className: String,
     schoolName: String,
     primaryColor: Color,
+    initialSubject: String = "",
+    canTakeDaily: Boolean = true,
+    subjectOptions: List<String> = emptyList(),
     onClose: () -> Unit
 ) {
     val context   = LocalContext.current
     val scope     = rememberCoroutineScope()
-    val isAttendanceLocked = remember { IdentityManager(context).isAttendanceLocked() }
+    val identityManager = remember { IdentityManager(context) }
+    val isAttendanceLocked = remember { identityManager.isAttendanceLocked() }
+    val isStaffUser = remember { identityManager.isStaffRole() }
+
+    val availableSubjects = remember(subjectOptions, initialSubject) {
+        (subjectOptions + listOfNotNull(initialSubject.takeIf { it.isNotBlank() })).distinct().sorted()
+    }
 
     // ── State ────────────────────────────────────────────────────────────────
     var selectedDate  by remember { mutableStateOf(LocalDate.now()) }
+    var isSubjectMode by remember { mutableStateOf(!canTakeDaily && availableSubjects.isNotEmpty()) }
+    var selectedSubject by remember {
+        mutableStateOf(
+            when {
+                initialSubject.isNotBlank() -> initialSubject
+                availableSubjects.isNotEmpty() -> availableSubjects.first()
+                else -> ""
+            }
+        )
+    }
     var students      by remember { mutableStateOf<List<Student>>(emptyList()) }
     var isLoading     by remember { mutableStateOf(true) }
     var isSaving      by remember { mutableStateOf(false) }
+    var showConfirmDialog by remember { mutableStateOf(false) }
 
-    // Unique student list for this class (de-duplicated by id since one student spans subjects)
-    val uniqueStudents = remember(students) {
-        students.distinctBy { it.id }.sortedBy { it.name }
+    // Student list filtered to subject enrollment when in Subject mode (else full class)
+    val uniqueStudents = remember(students, isSubjectMode, selectedSubject) {
+        val base = if (isSubjectMode && selectedSubject.isNotBlank()) {
+            val subMatched = students.filter { it.subject.equals(selectedSubject, ignoreCase = true) }
+            if (subMatched.isNotEmpty()) subMatched else students
+        } else {
+            students
+        }
+        base.distinctBy { it.id }.sortedBy { it.name }
     }
 
-    // Attendance status per student_id — default all to PRESENT
+    // Attendance status per student_id — default all to ABSENT
     val statusMap = remember { mutableStateMapOf<String, AttendanceStatus>() }
 
     val dateFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
     val displayFormatter = DateTimeFormatter.ofPattern("EEE, d MMM yyyy")
 
-    // ── Load students & existing attendance for the selected date ─────────────
-    LaunchedEffect(className, selectedDate) {
+    // ── Load students & existing attendance for the selected date / mode ──────
+    LaunchedEffect(className, selectedDate, isSubjectMode, selectedSubject) {
         isLoading = true
         withContext(Dispatchers.IO) {
             val db = SyncDatabase.getDatabase(context)
 
-            // Load all students in this class (any subject row is fine — we dedupe later)
             val loaded = db.studentDao().getStudentsByClass(className)
+            val dateStr = selectedDate.format(dateFormatter)
 
-            // Load any previously saved attendance for this date
-            val existing = db.studentDao()
-                .getAttendanceByClassAndDate(className, selectedDate.format(dateFormatter))
-                .associate { it.student_id to it.status }
+            val existing: Map<String, String> = if (isSubjectMode && selectedSubject.isNotBlank()) {
+                db.studentDao()
+                    .getSubjectAttendanceByClassSubjectAndDate(className, selectedSubject, dateStr)
+                    .associate { it.student_id to it.status }
+            } else {
+                db.studentDao()
+                    .getAttendanceByClassAndDate(className, dateStr)
+                    .associate { it.student_id to it.status }
+            }
 
             withContext(Dispatchers.Main) {
                 students = loaded
-                // Seed status map: use persisted value or default PRESENT
-                loaded.distinctBy { it.id }.forEach { student ->
-                    val savedStatus = existing[student.id]
+                statusMap.clear()
+                val scopedRoster = if (isSubjectMode && selectedSubject.isNotBlank()) {
+                    val subMatched = loaded.filter { it.subject.equals(selectedSubject, ignoreCase = true) }
+                    if (subMatched.isNotEmpty()) subMatched else loaded
+                } else {
+                    loaded
+                }
+                // Seed status map: use persisted value or default ABSENT
+                scopedRoster.distinctBy { it.id }.forEach { student ->
+                    val savedStatus = existing[student.id]?.trim()?.lowercase()
                     statusMap[student.id] = when (savedStatus) {
-                        "Absent" -> AttendanceStatus.ABSENT
-                        "Late"   -> AttendanceStatus.LATE
-                        else     -> AttendanceStatus.PRESENT
+                        "present" -> AttendanceStatus.PRESENT
+                        "late"    -> AttendanceStatus.LATE
+                        else      -> AttendanceStatus.ABSENT
                     }
                 }
                 isLoading = false
@@ -171,16 +219,33 @@ private fun AttendanceScreen(
     }
 
     // ── Save handler ──────────────────────────────────────────────────────────
-    fun saveRegister() {
+    fun executeSaveRegister() {
+        if (!isStaffUser) {
+            Toast.makeText(context, "Admin/Management roles monitor attendance only.", Toast.LENGTH_SHORT).show()
+            return
+        }
         scope.launch {
             isSaving = true
-            val records = statusMap.mapValues { (_, status) -> status.label }
-            saveAttendanceEvents(
-                context   = context,
-                className = className,
-                date      = selectedDate.format(dateFormatter),
-                records   = records
-            )
+            val records = uniqueStudents.associate { s ->
+                s.id to (statusMap[s.id] ?: AttendanceStatus.ABSENT).label
+            }
+            val dateStr = selectedDate.format(dateFormatter)
+            if (isSubjectMode && selectedSubject.isNotBlank()) {
+                saveSubjectAttendanceEvents(
+                    context     = context,
+                    className   = className,
+                    subjectName = selectedSubject,
+                    date        = dateStr,
+                    records     = records
+                )
+            } else {
+                saveAttendanceEvents(
+                    context   = context,
+                    className = className,
+                    date      = dateStr,
+                    records   = records
+                )
+            }
             isSaving = false
             Toast.makeText(context, "✅ Register saved!", Toast.LENGTH_SHORT).show()
             onClose()
@@ -188,9 +253,9 @@ private fun AttendanceScreen(
     }
 
     // ── Summary counters ──────────────────────────────────────────────────────
-    val presentCount = statusMap.values.count { it == AttendanceStatus.PRESENT }
-    val absentCount  = statusMap.values.count { it == AttendanceStatus.ABSENT }
-    val lateCount    = statusMap.values.count { it == AttendanceStatus.LATE }
+    val presentCount = uniqueStudents.count { (statusMap[it.id] ?: AttendanceStatus.ABSENT) == AttendanceStatus.PRESENT }
+    val absentCount  = uniqueStudents.count { (statusMap[it.id] ?: AttendanceStatus.ABSENT) == AttendanceStatus.ABSENT }
+    val lateCount    = uniqueStudents.count { (statusMap[it.id] ?: AttendanceStatus.ABSENT) == AttendanceStatus.LATE }
 
     // ── UI ────────────────────────────────────────────────────────────────────
     Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF0A0E2E)) {
@@ -199,13 +264,67 @@ private fun AttendanceScreen(
             // ── Header ────────────────────────────────────────────────────────
             AttendanceHeader(
                 schoolName   = schoolName,
-                className    = className,
+                className    = if (isSubjectMode && selectedSubject.isNotBlank()) "$className · $selectedSubject" else className,
                 primaryColor = primaryColor,
                 selectedDate = selectedDate.format(displayFormatter),
-                isLocked     = isAttendanceLocked,
+                isLocked     = isAttendanceLocked || !isStaffUser,
                 onDateClick  = { showDatePicker() },
                 onClose      = onClose
             )
+
+            // ── Mode Toggle & Subject Selector (when eligible) ────────────────
+            if (availableSubjects.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF0D1138))
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (canTakeDaily) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(false to "📅 Daily Roll Call", true to "📚 Subject Roll Call").forEach { (subjMode, label) ->
+                                val selected = isSubjectMode == subjMode
+                                Surface(
+                                    modifier = Modifier.clickable { isSubjectMode = subjMode },
+                                    shape = RoundedCornerShape(50),
+                                    color = if (selected) primaryColor else Color.White.copy(alpha = 0.1f)
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (isSubjectMode && availableSubjects.size > 1) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            availableSubjects.forEach { subj ->
+                                val selected = selectedSubject == subj
+                                Surface(
+                                    modifier = Modifier.clickable { selectedSubject = subj },
+                                    shape = RoundedCornerShape(50),
+                                    color = if (selected) primaryColor else Color.White.copy(alpha = 0.08f)
+                                ) {
+                                    Text(
+                                        text = subj,
+                                        color = Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // ── Summary Chips ─────────────────────────────────────────────────
             SummaryRow(
@@ -217,8 +336,8 @@ private fun AttendanceScreen(
             // ── Instruction Banner ────────────────────────────────────────────
             if (!isLoading && uniqueStudents.isNotEmpty()) {
                 Text(
-                    text = "Tap a student to cycle: Present → Absent → Late",
-                    color = Color.White.copy(alpha = 0.35f),
+                    text = "Tap a student to cycle: Absent → Present → Late (Default: Absent)",
+                    color = Color.White.copy(alpha = 0.45f),
                     fontSize = 11.sp,
                     textAlign = TextAlign.Center,
                     modifier = Modifier
@@ -242,14 +361,15 @@ private fun AttendanceScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         itemsIndexed(uniqueStudents, key = { _, s -> s.id }) { index, student ->
-                            val currentStatus = statusMap[student.id] ?: AttendanceStatus.PRESENT
+                            val currentStatus = statusMap[student.id] ?: AttendanceStatus.ABSENT
                             AttendanceStudentRow(
                                 index    = index + 1,
                                 student  = student,
                                 status   = currentStatus,
                                 onClick  = {
-                                    if (isAttendanceLocked) {
-                                        Toast.makeText(context, "🔒 Attendance registry is locked for editing.", Toast.LENGTH_SHORT).show()
+                                    if (isAttendanceLocked || !isStaffUser) {
+                                        val msg = if (!isStaffUser) "Admin roles monitor attendance only." else "🔒 Attendance registry is locked for editing."
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                     } else {
                                         statusMap[student.id] = currentStatus.next()
                                     }
@@ -263,26 +383,27 @@ private fun AttendanceScreen(
             // ── Save Button ──────────────────────────────────────────────────
             Button(
                 onClick  = {
-                    if (isAttendanceLocked) {
+                    if (isAttendanceLocked || !isStaffUser) {
                         onClose()
                     } else if (!isSaving) {
-                        saveRegister()
+                        if (absentCount > 0) showConfirmDialog = true
+                        else executeSaveRegister()
                     }
                 },
-                enabled  = isAttendanceLocked || (!isLoading && !isSaving && uniqueStudents.isNotEmpty()),
+                enabled  = isAttendanceLocked || !isStaffUser || (!isLoading && !isSaving && uniqueStudents.isNotEmpty()),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 16.dp)
                     .height(56.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isAttendanceLocked) Color.Gray else primaryColor
+                    containerColor = if (isAttendanceLocked || !isStaffUser) Color.Gray else primaryColor
                 ),
                 shape  = RoundedCornerShape(16.dp)
             ) {
                 if (isSaving) {
                     CircularProgressIndicator(color = Color.White, modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
                 } else {
-                    if (isAttendanceLocked) {
+                    if (isAttendanceLocked || !isStaffUser) {
                         Text("Close Window", fontSize = 16.sp, fontWeight = FontWeight.Bold)
                     } else {
                         Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(20.dp))
@@ -292,6 +413,30 @@ private fun AttendanceScreen(
                 }
             }
         }
+    }
+
+    if (showConfirmDialog) {
+        val label = if (isSubjectMode && selectedSubject.isNotBlank()) "$selectedSubject · $className" else className
+        AlertDialog(
+            onDismissRequest = { showConfirmDialog = false },
+            title = { Text("Confirm Roll Call", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("Save attendance for $label on ${selectedDate.format(displayFormatter)}?\n\n• Present: $presentCount\n• Late: $lateCount\n• Absent: $absentCount")
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showConfirmDialog = false
+                    executeSaveRegister()
+                }) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 

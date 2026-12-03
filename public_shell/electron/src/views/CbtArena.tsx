@@ -608,6 +608,78 @@ export function CbtArena({ onOpenHelp }: CbtArenaProps) {
     URL.revokeObjectURL(url);
   };
 
+  const parseNormalizedMarks = (raw: any, fallback = 1) => {
+    const parsed = typeof raw === 'number' ? raw : parseFloat(String(raw ?? '').trim());
+    if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+    return Math.round(Math.min(100, parsed) * 10000) / 10000;
+  };
+
+  // Batch-set uniform fractional/whole marks across all questions in the active bank (e.g. JAMB 100 / 60)
+  const handleBatchSetBankMarks = async () => {
+    if (!selectedBank || !Swal) return;
+    const count = studioQuestions.length;
+    const defaultTotal = 100;
+    const suggestedPerQ = count > 0 ? (Math.round((defaultTotal / count) * 10000) / 10000) : 1;
+
+    const { value: formRes } = await Swal.fire({
+      title: 'Batch Set Question Marks',
+      background: '#0b0f19',
+      color: '#fff',
+      confirmButtonColor: '#10b981',
+      cancelButtonColor: '#374151',
+      showCancelButton: true,
+      confirmButtonText: 'Apply to All Questions',
+      html: `
+        <div style="text-align:left; font-size:13px; display:flex; flex-direction:column; gap:12px;">
+          <p style="margin:0; color:rgba(255,255,255,0.65); line-height:1.5;">
+            Bank has <strong>${count}</strong> question${count === 1 ? '' : 's'}. Set uniform marks per question (decimals allowed, e.g. <code>1.67</code> for 60 JAMB Qs / 100 or <code>2.5</code> for 40 Qs / 100).
+          </p>
+          <div>
+            <label style="font-size:11px; color:rgba(255,255,255,0.6); display:block; margin-bottom:4px;">Quick Divide: Total Exam Marks ÷ ${count || 1}</label>
+            <input id="swal-total-exam-marks" type="number" step="any" min="1" placeholder="e.g. 100" class="modern-input" style="width:100%; box-sizing:border-box;" />
+          </div>
+          <div>
+            <label style="font-size:11px; color:rgba(255,255,255,0.6); display:block; margin-bottom:4px;">Marks Per Question *</label>
+            <input id="swal-per-q-marks" type="number" step="any" min="0.01" max="100" value="${suggestedPerQ}" class="modern-input" style="width:100%; box-sizing:border-box;" />
+          </div>
+        </div>
+      `,
+      didOpen: () => {
+        const totalEl = document.getElementById('swal-total-exam-marks') as HTMLInputElement | null;
+        const perQEl = document.getElementById('swal-per-q-marks') as HTMLInputElement | null;
+        if (totalEl && perQEl && count > 0) {
+          totalEl.addEventListener('input', () => {
+            const totalVal = parseFloat(totalEl.value);
+            if (Number.isFinite(totalVal) && totalVal > 0) {
+              perQEl.value = String(Math.round((totalVal / count) * 10000) / 10000);
+            }
+          });
+        }
+      },
+      preConfirm: () => {
+        const perQEl = document.getElementById('swal-per-q-marks') as HTMLInputElement | null;
+        const val = parseFloat(perQEl?.value || '');
+        if (!Number.isFinite(val) || val <= 0 || val > 100) {
+          Swal.showValidationMessage('Enter a valid mark between 0.01 and 100');
+          return null;
+        }
+        return Math.round(val * 10000) / 10000;
+      }
+    });
+
+    if (formRes) {
+      try {
+        const res = await (window.electronAPI.cbt as any).bulkSetBankMarks({ bank_id: selectedBank.id, marks: formRes });
+        if (res?.success) {
+          await refreshQuestions(selectedBank.id);
+          Swal.fire({ title: `Updated ${res.updated} question(s) to ${res.marks} marks each`, icon: 'success', timer: 1800, showConfirmButton: false, background: '#0b0f19', color: '#fff' });
+        }
+      } catch (e: any) {
+        Swal.fire('Error', e.message, 'error');
+      }
+    }
+  };
+
   // Open the tabbed Add Question React modal
   const handleAddQuestion = () => {
     if (!selectedBank) return;
@@ -624,7 +696,11 @@ export function CbtArena({ onOpenHelp }: CbtArenaProps) {
     if (!manualQ.question_text.trim()) { alert('Question text is required.'); return; }
     if (!manualQ.option_a.trim() || !manualQ.option_b.trim()) { alert('At least options A and B are required.'); return; }
     try {
-      await window.electronAPI.cbt.addQuestion({ bank_id: selectedBank.id, ...manualQ });
+      await window.electronAPI.cbt.addQuestion({
+        bank_id: selectedBank.id,
+        ...manualQ,
+        marks: parseNormalizedMarks(manualQ.marks, 1),
+      });
       await refreshQuestions(selectedBank.id);
       setShowAddQModal(false);
       Swal?.fire({ title: 'Added!', icon: 'success', timer: 1200, showConfirmButton: false, background: '#0b0f19', color: '#fff' });
@@ -669,7 +745,7 @@ export function CbtArena({ onOpenHelp }: CbtArenaProps) {
         option_c: (editQ.option_c || '').trim(),
         option_d: (editQ.option_d || '').trim(),
         correct_option: editQ.correct_option.toUpperCase(),
-        marks: editQ.marks
+        marks: parseNormalizedMarks(editQ.marks, 1)
       });
       await refreshQuestions(selectedBank.id);
       setShowEditQModal(false);
@@ -724,6 +800,7 @@ export function CbtArena({ onOpenHelp }: CbtArenaProps) {
       const cols = lines[i].split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/).map(c => c.replace(/^"|"$/g, '').trim());
       const qtext = cols[colMap['question_text']] || '';
       if (!qtext) continue;
+      const rawMarks = colMap['marks'] !== undefined ? parseFloat(cols[colMap['marks']]) : 1;
       rows.push({
         question_text: qtext,
         option_a:      cols[colMap['option_a']] || '',
@@ -731,7 +808,7 @@ export function CbtArena({ onOpenHelp }: CbtArenaProps) {
         option_c:      colMap['option_c'] !== undefined ? cols[colMap['option_c']] || '' : '',
         option_d:      colMap['option_d'] !== undefined ? cols[colMap['option_d']] || '' : '',
         correct_option: (cols[colMap['correct_option']] || 'A').toUpperCase(),
-        marks:          parseInt(colMap['marks'] !== undefined ? cols[colMap['marks']] : '1') || 1,
+        marks:          Number.isFinite(rawMarks) && rawMarks > 0 ? Math.round(Math.min(100, rawMarks) * 10000) / 10000 : 1,
       });
     }
     return { rows, error: '' };
@@ -1925,13 +2002,17 @@ export function CbtArena({ onOpenHelp }: CbtArenaProps) {
       let tbodyHtml = '';
       attemptedTokens.forEach((t: any) => {
         const score = t.score || 0;
-        const passed = score >= passMark;
+        const pct = t.percentage !== null && t.percentage !== undefined
+          ? t.percentage
+          : (t.max_score > 0 ? Math.round((score / t.max_score) * 100) : Math.round(score));
+        const passed = pct >= passMark;
+        const scoreDisplay = t.max_score > 0 ? `${score} / ${t.max_score} (${pct}%)` : `${score}`;
         
         tbodyHtml += `
           <tr style="border-bottom:1px solid rgba(255,255,255,0.05);">
             <td style="padding:10px; text-align: left;">${t.candidate_name || 'Unknown'}</td>
             <td style="text-align: left;">${t.class_name || '-'}</td>
-            <td style="font-weight:bold; text-align: left; color:${passed ? '#10b981' : '#ef4444'};">${score}%</td>
+            <td style="font-weight:bold; text-align: left; color:${passed ? '#10b981' : '#ef4444'};">${scoreDisplay}</td>
             <td style="text-align: left;">
               <select class="promo-toggle swal-custom-select" data-token-id="${t.id}" data-student-id="${t.student_id}" style="padding:4px 8px; font-size:11px; border-radius: 6px; border: 1px solid ${passed ? 'rgba(16,185,129,0.3)' : 'rgba(239,68,68,0.3)'}; background:${passed ? 'rgba(16,185,129,0.1)' : 'rgba(239,68,68,0.1)'}; color:${passed ? '#10b981' : '#ef4444'};">
                 <option value="promote" ${passed ? 'selected' : ''}>Promote</option>
@@ -2291,6 +2372,22 @@ export function CbtArena({ onOpenHelp }: CbtArenaProps) {
                       }}
                     >
                       Upload via Nexus Scholar 🪄
+                    </button>
+                    <button
+                      onClick={handleBatchSetBankMarks}
+                      disabled={studioQuestions.length === 0}
+                      className="secondary-btn"
+                      title="Set uniform fractional or whole marks for all questions in this bank (e.g. JAMB 100 / 60)"
+                      style={{
+                        padding: '8px 14px',
+                        fontSize: '12px',
+                        borderColor: 'rgba(16, 185, 129, 0.35)',
+                        color: '#10b981',
+                        opacity: studioQuestions.length === 0 ? 0.5 : 1,
+                        cursor: studioQuestions.length === 0 ? 'not-allowed' : 'pointer'
+                      }}
+                    >
+                      ⚡ Batch Set Marks
                     </button>
                     <input 
                       type="file" 
@@ -3397,7 +3494,7 @@ export function CbtArena({ onOpenHelp }: CbtArenaProps) {
                                     {activeCandidate.parent_phone && <span>Phone: <strong style={{ color: '#e2e8f0' }}>{activeCandidate.parent_phone}</strong></span>}
                                     <span>Batch: <strong style={{ color: '#14b8a6' }}>{activeCandidate.batch_name || 'Unassigned'}{activeCandidate.batch_start_time ? ` (${activeCandidate.batch_start_time} - ${activeCandidate.batch_end_time || ''})` : ''}</strong></span>
                                     {activeCandidate.seat_number && <span>Seat: <strong style={{ color: '#818cf8' }}>#{activeCandidate.seat_number} ({activeCandidate.station_id || 'S' + activeCandidate.seat_number})</strong></span>}
-                                    {activeCandidate.score !== null && <span>Score: <strong style={{ color: '#34d399' }}>{activeCandidate.score}%</strong></span>}
+                                    {activeCandidate.score !== null && activeCandidate.score !== undefined && <span>Score: <strong style={{ color: '#34d399' }}>{activeCandidate.score} pts{activeCandidate.max_score ? ` / ${activeCandidate.max_score}` : ''}{activeCandidate.percentage !== undefined && activeCandidate.percentage !== null ? ` (${activeCandidate.percentage}%)` : ''}</strong></span>}
                                   </div>
                                 </div>
                                 <button
@@ -3568,7 +3665,11 @@ export function CbtArena({ onOpenHelp }: CbtArenaProps) {
                                             <td style={{ fontFamily: 'monospace', fontWeight: 'bold', color: '#f59e0b' }}>{t.token}</td>
                                             <td style={{ color: 'var(--text-dim)' }}>{t.batch_name || 'Unassigned'}</td>
                                             <td style={{ fontWeight: 'bold', textTransform: 'uppercase', fontSize: '10px', color: statusColor }}>{t.status}</td>
-                                            <td style={{ textAlign: 'right', fontWeight: 'bold', color: '#fff', paddingRight: '10px' }}>{t.score !== null ? `${t.score}%` : '-'}</td>
+                                            <td style={{ textAlign: 'right', fontWeight: 'bold', color: '#fff', paddingRight: '10px' }}>
+                                              {t.score !== null && t.score !== undefined
+                                                ? `${t.score} pts${t.max_score ? ` / ${t.max_score}` : ''}${t.percentage !== undefined && t.percentage !== null ? ` (${t.percentage}%)` : ''}`
+                                                : '-'}
+                                            </td>
                                           </tr>
                                         );
                                       })
@@ -3802,11 +3903,11 @@ export function CbtArena({ onOpenHelp }: CbtArenaProps) {
                       </select>
                     </div>
                     <div>
-                      <label style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-dim)', display: 'block', marginBottom: '6px', textTransform: 'uppercase' }}>Marks</label>
+                      <label style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-dim)', display: 'block', marginBottom: '6px', textTransform: 'uppercase' }}>Marks (Decimals OK)</label>
                       <input
-                        type="number" min={1} max={20}
+                        type="number" min={0.01} max={100} step="any"
                         value={manualQ.marks}
-                        onChange={e => setManualQ(q => ({ ...q, marks: parseInt(e.target.value) || 1 }))}
+                        onChange={e => setManualQ(q => ({ ...q, marks: e.target.value as any }))}
                         className="modern-input"
                         style={{ width: '100%', boxSizing: 'border-box' }}
                       />
@@ -4066,11 +4167,11 @@ export function CbtArena({ onOpenHelp }: CbtArenaProps) {
                     </select>
                   </div>
                   <div>
-                    <label style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-dim)', display: 'block', marginBottom: '6px', textTransform: 'uppercase' }}>Marks</label>
+                    <label style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-dim)', display: 'block', marginBottom: '6px', textTransform: 'uppercase' }}>Marks (Decimals OK)</label>
                     <input
-                      type="number" min={1} max={20}
-                      value={editQ.marks || 1}
-                      onChange={e => setEditQ(q => ({ ...q, marks: parseInt(e.target.value) || 1 }))}
+                      type="number" min={0.01} max={100} step="any"
+                      value={editQ.marks ?? 1}
+                      onChange={e => setEditQ((q: any) => ({ ...q, marks: e.target.value }))}
                       className="modern-input"
                       style={{ width: '100%', boxSizing: 'border-box' }}
                     />

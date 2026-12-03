@@ -8,9 +8,9 @@
  * and the report generator.
  *
  * Tests:
- *  1.  PAC score ≥ 85 is considered "passed"
- *  2.  PAC score < 85 is considered "failed"
- *  3.  PAC score of exactly 85 is the boundary pass case
+ *  1.  PAC score ≥ 80 is considered "passed"
+ *  2.  PAC score < 80 is considered "failed"
+ *  3.  PAC score of exactly 80 is the boundary pass case
  *  4.  Completion rate is 0 when no packs are done
  *  5.  Completion rate is 100 when all 10 packs are done
  *  6.  Completion rate rounds correctly for partial completion
@@ -35,7 +35,7 @@ import { describe, it, expect } from 'vitest';
 // ── Pure logic helpers ──────────────────────────────────────────────────────
 
 /** Mirrors the PAC pass/fail rule used in IPC handlers and report-compiler */
-const PAC_PASS_THRESHOLD = 85;
+const PAC_PASS_THRESHOLD = 80;
 
 function isPacPassed(score) {
   return typeof score === 'number' && score >= PAC_PASS_THRESHOLD;
@@ -106,18 +106,18 @@ function makePayload(studentOverrides = {}) {
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 describe('Phase 10 — ILS PAC pass/fail logic', () => {
-  it('1. score ≥ 85 is passed', () => {
+  it('1. score ≥ 80 is passed', () => {
     expect(isPacPassed(90)).toBe(true);
     expect(isPacPassed(100)).toBe(true);
   });
 
-  it('2. score < 85 is failed', () => {
-    expect(isPacPassed(84)).toBe(false);
+  it('2. score < 80 is failed', () => {
+    expect(isPacPassed(79)).toBe(false);
     expect(isPacPassed(0)).toBe(false);
   });
 
-  it('3. score of exactly 85 is the boundary pass', () => {
-    expect(isPacPassed(85)).toBe(true);
+  it('3. score of exactly 80 is the boundary pass', () => {
+    expect(isPacPassed(80)).toBe(true);
   });
 });
 
@@ -147,8 +147,8 @@ describe('Phase 10 — ILS completion rate', () => {
 describe('Phase 10 — ILS per-subject aggregation', () => {
   const rows = [
     { subject: 'Mathematics', pack_number: 1, score: 90  }, // pass
-    { subject: 'Mathematics', pack_number: 2, score: 80  }, // fail
-    { subject: 'Mathematics', pack_number: 3, score: 85  }, // pass (boundary)
+    { subject: 'Mathematics', pack_number: 2, score: 75  }, // fail
+    { subject: 'Mathematics', pack_number: 3, score: 80  }, // pass (boundary)
     { subject: 'English',     pack_number: 1, score: 95  }, // pass
     { subject: 'English',     pack_number: 2, score: 70  }, // fail
   ];
@@ -158,12 +158,12 @@ describe('Phase 10 — ILS per-subject aggregation', () => {
   const english = summary.find(s => s.subject === 'English');
 
   it('7. packs_completed counts only passed packs', () => {
-    expect(maths.packs_completed).toBe(2);   // 90 and 85
+    expect(maths.packs_completed).toBe(2);   // 90 and 80
     expect(english.packs_completed).toBe(1); // 95 only
   });
 
   it('8. total_hundreds sums scores of passed packs only', () => {
-    expect(maths.total_hundreds).toBe(175);  // 90 + 85
+    expect(maths.total_hundreds).toBe(170);  // 90 + 80
     expect(english.total_hundreds).toBe(95); // 95
   });
 
@@ -174,8 +174,8 @@ describe('Phase 10 — ILS per-subject aggregation', () => {
   });
 
   it('10. average is correct for completed packs', () => {
-    // Math: (90 + 85) / 2 = 87.5
-    expect(maths.average).toBe(87.5);
+    // Math: (90 + 80) / 2 = 85
+    expect(maths.average).toBe(85);
     // English: 95 / 1 = 95
     expect(english.average).toBe(95);
   });

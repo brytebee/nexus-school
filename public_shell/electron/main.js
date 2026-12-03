@@ -24,6 +24,10 @@ const crypto = require("crypto");
 const os = require("os");
 const dgram = require("dgram");
 const { database, server, reports } = require("@nexus/engine");
+const gradingConfigResolver = require("@nexus/engine").gradingConfigResolver || (() => {
+  try { return require("../../private_engine/src/gradingConfigResolver"); }
+  catch (_) { return require("@nexus/engine/src/gradingConfigResolver"); }
+})();
 const scholar = require("@nexus/engine").scholar || require("@nexus/engine/src/scholar");
 const { startServer, setSchoolConfig, setSchoolLicense, setActivationStatus, revokeDevice, logActivity,
         handleCSVUpload, handleGradesCSVUpload, handleAttendanceCSVUpload, handleClassesCSVUpload,
@@ -339,7 +343,7 @@ ipcMain.handle = function(channel, listener) {
                 const db = database.getDb();
                 let requiredUpTo = null;
                 if (
-                    ['classes:saveConfig', 'classes:addArm', 'classes:saveArms', 'classes:removeArm', 'classes:create', 'create-class'].includes(channel) ||
+                    ['classes:saveConfig', 'classes:addArm', 'classes:saveArms', 'classes:removeArm', 'classes:delete', 'classes:create', 'create-class'].includes(channel) ||
                     (channel.includes('saveSystemSetting') && args[0]?.key === 'class_hierarchy')
                 ) {
                     requiredUpTo = 'identity';
@@ -529,6 +533,15 @@ ipcMain.handle("sync:status", () => syncWorker.getSyncStatus());
 ipcMain.handle("sync:get-cloud-config", () => syncWorker.getCloudConfig());
 ipcMain.handle("sync:activate-cloud", async (_event, options) => syncWorker.activateCloud(options));
 ipcMain.handle("sync:deactivate-cloud", async () => syncWorker.deactivateCloud());
+
+function triggerImmediateRosterSync(options = {}) {
+  syncWorker.pushStaffRosterToWebsite(options).catch((err) => {
+    console.warn("[RosterSync] Immediate website push failed (non-fatal):", err.message);
+  });
+  syncWorker.pushSchoolDelta().catch((err) => {
+    console.warn("[RosterSync] Immediate cloud delta push failed (non-fatal):", err.message);
+  });
+}
 
 // Cloud Bot Management IPC Handlers
 ipcMain.handle("cloud-pulse:init-bot", async () => {
@@ -1137,11 +1150,10 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
                 photo = COALESCE(excluded.photo, students.photo)
         `);
         for (const s of cloudStudents) {
-            const fullClass = [s.className, s.classArm].filter(Boolean).join(' ');
             upsertStudent.run(
                 s.studentId || s.id,
                 s.name,
-                fullClass,
+                s.className || '',
                 s.classArm || '',
                 s.admissionNo || '',
                 s.photoUrl || s.photo || null
@@ -1471,15 +1483,21 @@ ipcMain.handle("department-managers:save", (event, manager) => {
         const title = manager_title || 'Principal';
         const name = manager_name || '';
         const sign = sign_base64 || null;
+        const hasScaleField = Boolean(manager) && (Object.prototype.hasOwnProperty.call(manager, 'grading_scale') || Object.prototype.hasOwnProperty.call(manager, 'gradingScale'));
         const scaleVal = grading_scale !== undefined ? grading_scale : gradingScale;
-        const scaleStr = scaleVal ? (typeof scaleVal === 'string' ? scaleVal : JSON.stringify(scaleVal)) : null;
+        let scaleStr = scaleVal ? (typeof scaleVal === 'string' ? scaleVal : JSON.stringify(scaleVal)) : null;
 
         if (id) {
+            if (!hasScaleField) {
+                const existing = db.prepare("SELECT grading_scale FROM department_managers WHERE id = ?").get(id);
+                scaleStr = existing?.grading_scale || null;
+            }
             db.prepare(`
                 UPDATE department_managers
                 SET section_name = ?, class_prefixes = ?, manager_title = ?, manager_name = ?, sign_base64 = ?, grading_scale = ?, updated_at = datetime('now')
                 WHERE id = ?
             `).run(section_name.trim(), prefixesStr, title.trim(), name.trim(), sign, scaleStr, id);
+            syncWorker.pushClassesToWebsite().catch(() => {});
             return { ok: true, id };
         } else {
             const res = db.prepare(`
@@ -1490,9 +1508,10 @@ ipcMain.handle("department-managers:save", (event, manager) => {
                     manager_title = excluded.manager_title,
                     manager_name = excluded.manager_name,
                     sign_base64 = excluded.sign_base64,
-                    grading_scale = excluded.grading_scale,
+                    grading_scale = COALESCE(excluded.grading_scale, department_managers.grading_scale),
                     updated_at = datetime('now')
             `).run(section_name.trim(), prefixesStr, title.trim(), name.trim(), sign, scaleStr);
+            syncWorker.pushClassesToWebsite().catch(() => {});
             return { ok: true, id: res.lastInsertRowid };
         }
     } catch (err) {
@@ -1505,9 +1524,29 @@ ipcMain.handle("department-managers:delete", (event, { id }) => {
     try {
         if (!id) return { ok: false, error: "Manager ID is required." };
         database.getDb().prepare("DELETE FROM department_managers WHERE id = ?").run(id);
+        syncWorker.pushClassesToWebsite().catch(() => {});
         return { ok: true };
     } catch (err) {
         console.error("Failed to delete department manager:", err);
+        return { ok: false, error: err.message };
+    }
+});
+
+ipcMain.handle("grading:resolve-for-class", (event, { className } = {}) => {
+    try {
+        const db = database.getDb();
+        const termCfg = db.prepare("SELECT * FROM school_term_config WHERE id = 1").get() || {};
+        let deptMgrs = [];
+        try {
+            deptMgrs = db.prepare("SELECT * FROM department_managers ORDER BY id ASC").all() || [];
+        } catch (_) {}
+        const resolved = gradingConfigResolver.resolveSectionResultConfig({
+            className: className || "",
+            departmentManagers: deptMgrs,
+            termConfig: termCfg,
+        });
+        return { ok: true, ...resolved };
+    } catch (err) {
         return { ok: false, error: err.message };
     }
 });
@@ -4166,6 +4205,192 @@ ipcMain.handle("classes:removeArm", (event, { hierarchyClass, arm }) => {
   }
 });
 
+function inspectClassDependencies(db, hierarchyClass) {
+  const cleanClass = String(hierarchyClass || '').trim();
+  const norm = cleanClass.replace(/\s+/g, '').toUpperCase();
+  const safeCount = (sql, ...params) => {
+    try { return db.prepare(sql).get(...params)?.c || 0; }
+    catch (_) { return 0; }
+  };
+  const normExpr = (col) => `UPPER(replace(TRIM(COALESCE(${col}, '')), ' ', ''))`;
+
+  const students = safeCount(
+    `SELECT COUNT(*) AS c FROM students
+     WHERE ${normExpr('class_name')} = ?
+        OR UPPER(replace(TRIM(COALESCE(class_name,'') || ' ' || COALESCE(class_arm,'')), ' ', '')) = ?`,
+    norm, norm
+  );
+  const teacherAllocations = safeCount(
+    `SELECT COUNT(*) AS c FROM teacher_allocations WHERE ${normExpr('class_name')} = ? OR ${normExpr('class_name')} LIKE ?`,
+    norm, `${norm}%`
+  );
+  // Count exact class + qualified-arm matches accurately
+  const armRows = db.prepare("SELECT arm FROM class_arms WHERE LOWER(TRIM(hierarchy_class)) = LOWER(?)").all(cleanClass);
+  const fullNorms = Array.from(new Set([norm, ...armRows.map(r => `${cleanClass} ${r.arm}`.replace(/\s+/g, '').toUpperCase())]));
+  const inPlaceholders = fullNorms.map(() => '?').join(',');
+
+  const allocCount = safeCount(
+    `SELECT COUNT(*) AS c FROM teacher_allocations WHERE ${normExpr('class_name')} IN (${inPlaceholders})`,
+    ...fullNorms
+  );
+  const formTeacherCount = safeCount(
+    `SELECT COUNT(*) AS c FROM form_teachers WHERE ${normExpr('class_name')} IN (${inPlaceholders})`,
+    ...fullNorms
+  );
+  const feeCount = safeCount(
+    `SELECT COUNT(*) AS c FROM fee_structures WHERE ${normExpr('class_name')} IN (${inPlaceholders})`,
+    ...fullNorms
+  );
+  const extrasCount = safeCount(
+    `SELECT COUNT(*) AS c FROM fee_extras WHERE ${normExpr('class_name')} IN (${inPlaceholders})`,
+    ...fullNorms
+  );
+  const dailyAttCount = safeCount(
+    `SELECT COUNT(*) AS c FROM daily_attendance WHERE ${normExpr('class_name')} IN (${inPlaceholders})`,
+    ...fullNorms
+  );
+  const subjAttCount = safeCount(
+    `SELECT COUNT(*) AS c FROM subject_attendance WHERE ${normExpr('class_name')} IN (${inPlaceholders})`,
+    ...fullNorms
+  );
+  const cbtCount = safeCount(
+    `SELECT COUNT(*) AS c FROM cbt_exams WHERE ${normExpr('class_name')} IN (${inPlaceholders})`,
+    ...fullNorms
+  );
+
+  const total = students + allocCount + formTeacherCount + feeCount + extrasCount + dailyAttCount + subjAttCount + cbtCount;
+  return {
+    students,
+    teacherAllocations: allocCount,
+    formTeachers: formTeacherCount,
+    feeStructures: feeCount,
+    feeExtras: extrasCount,
+    dailyAttendance: dailyAttCount,
+    subjectAttendance: subjAttCount,
+    cbtExams: cbtCount,
+    total,
+    fullNorms,
+  };
+}
+
+ipcMain.handle("classes:inspectDependencies", (event, { hierarchyClass }) => {
+  try {
+    const db = database.getDb();
+    const counts = inspectClassDependencies(db, hierarchyClass);
+    return { success: true, counts };
+  } catch (err) {
+    console.error("Failed to inspect class dependencies:", err);
+    return { success: false, error: err.message };
+  }
+});
+
+ipcMain.handle("classes:delete", async (event, { hierarchyClass, targetClass = null, targetArm = '' }) => {
+  try {
+    if (!currentAdminSession || currentAdminSession.role_level < 5) {
+      return { success: false, error: "Manager or Superadmin access required to delete a class." };
+    }
+    const cleanClass = String(hierarchyClass || '').trim();
+    if (!cleanClass) return { success: false, error: "Class name is required." };
+
+    const db = database.getDb();
+    const counts = inspectClassDependencies(db, cleanClass);
+    const cleanTarget = targetClass ? String(targetClass).trim() : '';
+
+    if (counts.total > 0 && !cleanTarget) {
+      return { success: false, error: "CLASS_HAS_DEPENDENCIES", counts };
+    }
+    if (cleanTarget && cleanTarget.replace(/\s+/g, '').toUpperCase() === cleanClass.replace(/\s+/g, '').toUpperCase()) {
+      return { success: false, error: "Target class must be different from the class being deleted." };
+    }
+
+    const cleanTargetArm = String(targetArm || '').trim();
+    const destFullClass = cleanTargetArm ? `${cleanTarget} ${cleanTargetArm}` : cleanTarget;
+    const normExpr = (col) => `UPPER(replace(TRIM(COALESCE(${col}, '')), ' ', ''))`;
+    const placeholders = counts.fullNorms.map(() => '?').join(',');
+
+    db.transaction(() => {
+      if (counts.total > 0 && cleanTarget) {
+        const normSource = cleanClass.replace(/\s+/g, '').toUpperCase();
+        db.prepare(`
+          UPDATE students SET class_name = ?, class_arm = ?
+          WHERE ${normExpr('class_name')} = ?
+             OR UPPER(replace(TRIM(COALESCE(class_name,'') || ' ' || COALESCE(class_arm,'')), ' ', '')) = ?
+        `).run(cleanTarget, cleanTargetArm, normSource, normSource);
+
+        try {
+          db.prepare(`
+            INSERT OR IGNORE INTO teacher_allocations (teacher_id, class_name, subject)
+            SELECT teacher_id, ?, subject FROM teacher_allocations
+            WHERE ${normExpr('class_name')} IN (${placeholders})
+          `).run(destFullClass, ...counts.fullNorms);
+          db.prepare(`DELETE FROM teacher_allocations WHERE ${normExpr('class_name')} IN (${placeholders})`).run(...counts.fullNorms);
+        } catch (_) {}
+
+        try {
+          db.prepare(`
+            INSERT OR IGNORE INTO form_teachers (class_name, teacher_id)
+            SELECT ?, teacher_id FROM form_teachers
+            WHERE ${normExpr('class_name')} IN (${placeholders})
+          `).run(destFullClass, ...counts.fullNorms);
+          db.prepare(`DELETE FROM form_teachers WHERE ${normExpr('class_name')} IN (${placeholders})`).run(...counts.fullNorms);
+        } catch (_) {}
+
+        try {
+          db.prepare(`
+            INSERT OR IGNORE INTO fee_structures (class_name, item_name, amount, term, bank_account_id, is_optional)
+            SELECT ?, item_name, amount, term, bank_account_id, is_optional FROM fee_structures
+            WHERE ${normExpr('class_name')} IN (${placeholders})
+          `).run(destFullClass, ...counts.fullNorms);
+          db.prepare(`DELETE FROM fee_structures WHERE ${normExpr('class_name')} IN (${placeholders})`).run(...counts.fullNorms);
+        } catch (_) {}
+
+        try { db.prepare(`UPDATE fee_extras SET class_name = ? WHERE ${normExpr('class_name')} IN (${placeholders})`).run(destFullClass, ...counts.fullNorms); } catch (_) {}
+        try { db.prepare(`UPDATE daily_attendance SET class_name = ? WHERE ${normExpr('class_name')} IN (${placeholders})`).run(destFullClass, ...counts.fullNorms); } catch (_) {}
+        try { db.prepare(`UPDATE subject_attendance SET class_name = ? WHERE ${normExpr('class_name')} IN (${placeholders})`).run(destFullClass, ...counts.fullNorms); } catch (_) {}
+        try { db.prepare(`UPDATE cbt_exams SET class_name = ? WHERE ${normExpr('class_name')} IN (${placeholders})`).run(destFullClass, ...counts.fullNorms); } catch (_) {}
+      }
+
+      try { db.prepare("DELETE FROM class_arm_configs WHERE LOWER(TRIM(hierarchy_class)) = LOWER(?) OR hierarchy_class = ?").run(cleanClass, cleanClass); } catch (_) {}
+      db.prepare("DELETE FROM class_arms WHERE LOWER(TRIM(hierarchy_class)) = LOWER(?) OR hierarchy_class = ?").run(cleanClass, cleanClass);
+      db.prepare("DELETE FROM class_configs WHERE LOWER(TRIM(hierarchy_class)) = LOWER(?) OR hierarchy_class = ?").run(cleanClass, cleanClass);
+
+      const setting = db.prepare("SELECT value FROM system_settings WHERE key = 'class_hierarchy'").get();
+      if (setting?.value) {
+        try {
+          const hierarchy = JSON.parse(setting.value);
+          if (Array.isArray(hierarchy)) {
+            const nextHierarchy = hierarchy.filter(
+              (c) => String(c || '').trim().toLowerCase() !== cleanClass.toLowerCase()
+            );
+            db.prepare("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('class_hierarchy', ?)")
+              .run(JSON.stringify(nextHierarchy));
+          }
+        } catch (_) {}
+      }
+
+      if (currentAdminSession) {
+        const detail = cleanTarget
+          ? `Deleted class "${cleanClass}" (transferred ${counts.total} linked records to "${destFullClass}")`
+          : `Deleted empty class "${cleanClass}"`;
+        db.prepare("INSERT INTO audit_logs (admin_id, action, target, details) VALUES (?, 'DELETE_CLASS', 'class_configs', ?)")
+          .run(currentAdminSession.id, detail);
+      }
+    })();
+
+    syncWorker.pushClassesToWebsite().catch((err) => {
+      console.warn("[classes:delete] Website class sync failed (non-fatal):", err.message);
+    });
+    if (counts.total > 0 && cleanTarget) {
+      triggerImmediateRosterSync();
+    }
+
+    return { success: true, transferred: counts.total };
+  } catch (err) {
+    console.error("Failed to delete class:", err);
+    return { success: false, error: err.message };
+  }
+});
+
 ipcMain.handle("create-class", async (event, { className, maxSubjects, passMarkOverride, arms }) => {
   try {
     if (!className || className.trim() === '') {
@@ -4196,9 +4421,26 @@ ipcMain.handle("create-class", async (event, { className, maxSubjects, passMarkO
 
     const setting = db.prepare("SELECT value FROM system_settings WHERE key = 'class_hierarchy'").get();
     const hierarchy = setting ? JSON.parse(setting.value) : [];
+    const normNewClass = cleanClassName.replace(/\s+/g, ' ').toUpperCase();
+    const compactNewClass = cleanClassName.replace(/\s+/g, '').toUpperCase();
 
-    if (hierarchy.map(c => c.toUpperCase()).includes(cleanClassName.toUpperCase())) {
+    if (hierarchy.some(c => {
+      const s = String(c || '').trim();
+      return s.replace(/\s+/g, ' ').toUpperCase() === normNewClass || s.replace(/\s+/g, '').toUpperCase() === compactNewClass;
+    })) {
       return { success: false, error: "Class already exists in the system" };
+    }
+
+    const existingArms = db.prepare("SELECT hierarchy_class, arm FROM class_arms").all();
+    const collidingArm = existingArms.find(a => {
+      const combined = `${String(a.hierarchy_class || '').trim()} ${String(a.arm || '').trim()}`.trim();
+      return combined.replace(/\s+/g, ' ').toUpperCase() === normNewClass || combined.replace(/\s+/g, '').toUpperCase() === compactNewClass;
+    });
+    if (collidingArm) {
+      return {
+        success: false,
+        error: `"${cleanClassName}" duplicates existing class & arm "${collidingArm.hierarchy_class} ${collidingArm.arm}". Open "${collidingArm.hierarchy_class}" -> Manage to work with arm "${collidingArm.arm}" instead.`
+      };
     }
 
     db.transaction(() => {
@@ -4619,14 +4861,17 @@ ipcMain.handle(
       if (email && !isValidEmail(email)) {
         return { ok: false, error: "Invalid email address format." };
       }
+      ensureTeacherColumns();
       const db = database.getDb();
+      const nowIso = new Date().toISOString();
       db.prepare(
-        `INSERT INTO teachers (id, name, phone, email, signature)
-         VALUES (@id, @name, @phone, @email, @signature)
+        `INSERT INTO teachers (id, name, phone, email, signature, updated_at)
+         VALUES (@id, @name, @phone, @email, @signature, @updated_at)
          ON CONFLICT(id) DO UPDATE SET
            name=excluded.name, phone=excluded.phone,
-           email=excluded.email, signature=excluded.signature`,
-      ).run({ id, name, phone: phone || "", email: email || "", signature: signature || null });
+           email=excluded.email, signature=excluded.signature,
+           updated_at=excluded.updated_at`,
+      ).run({ id, name, phone: phone || "", email: email || "", signature: signature || null, updated_at: nowIso });
 
       if (allocations && allocations.length > 0) {
         const insertAlloc = db.prepare(
@@ -4647,6 +4892,7 @@ ipcMain.handle(
       console.log(
         `[Form] Teacher added: ${name} with ${(allocations || []).length} class allocations.`,
       );
+      triggerImmediateRosterSync();
       return { ok: true, id };
     } catch (err) {
       console.error("[Form] Failed to add teacher:", err);
@@ -4658,11 +4904,13 @@ ipcMain.handle(
 // ── Form-based Teacher Update — profile only (legacy stub) ────────────────────────────
 ipcMain.handle("update-teacher", (event, { id, name, phone, email }) => {
   try {
+    ensureTeacherColumns();
     const db = database.getDb();
     db.prepare(
-      "UPDATE teachers SET name=@name, phone=@phone, email=@email WHERE id=@id",
-    ).run({ id, name, phone: phone || "", email: email || "" });
+      "UPDATE teachers SET name=@name, phone=@phone, email=@email, updated_at=@updated_at WHERE id=@id",
+    ).run({ id, name, phone: phone || "", email: email || "", updated_at: new Date().toISOString() });
     console.log(`[Form] Teacher profile updated: ${name}`);
+    triggerImmediateRosterSync();
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err.message };
@@ -4712,6 +4960,7 @@ ipcMain.handle("update-teacher-full", (event, { id, name, phone, email, signatur
       }
     })();
     console.log(`[Form] Teacher ${id} fully updated (Host: ${host_class || 'None'}).`);
+    triggerImmediateRosterSync();
     return { ok: true };
   } catch (err) {
     console.error('[Form] update-teacher-full failed:', err);
@@ -4838,6 +5087,7 @@ ipcMain.handle("add-student-form", (event, { id, name, class_name, class_arm, su
     }
     // ─────────────────────────────────────────────────────────────────────────
 
+    triggerImmediateRosterSync();
     return { ok: true, overflow: status === 'overflow' };
   } catch (err) {
     return { ok: false, error: err.message };
@@ -4921,6 +5171,7 @@ ipcMain.handle("update-student", (event, { id, name, class_name, class_arm, subj
     }
     // ─────────────────────────────────────────────────────────────────────────
 
+    triggerImmediateRosterSync();
     return { ok: true };
   } catch (err) {
     console.error('[Form] update-student failed:', err);
@@ -5279,6 +5530,7 @@ ipcMain.handle("delete-teacher", (event, { id }) => {
     // the teacher row itself to avoid orphaned foreign key references.
     db.transaction(() => {
       db.prepare("DELETE FROM teacher_allocations WHERE teacher_id = ?").run(id);
+      try { db.prepare("DELETE FROM form_teachers WHERE teacher_id = ?").run(id); } catch (_) {}
       // Null-out teacher attribution in grade records rather than deleting
       // student data — grades remain intact but lose teacher attribution.
       db.prepare("UPDATE student_records SET teacher_id = NULL WHERE teacher_id = ?").run(id);
@@ -5287,6 +5539,7 @@ ipcMain.handle("delete-teacher", (event, { id }) => {
     })();
     if (currentAdminSession) db.prepare("INSERT INTO audit_logs (admin_id, action, target, details) VALUES (?, 'DELETE_TEACHER', 'teachers', ?)").run(currentAdminSession.id, `Deleted teacher: ${target.name} (${id})`);
     console.log(`[Dir] Teacher ${id} (${target.name}) permanently deleted by ${currentAdminSession.username}.`);
+    triggerImmediateRosterSync({ deletedTeacherIds: [id], force: true });
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err.message };
@@ -5616,7 +5869,7 @@ ipcMain.handle('ils:insert-pac-score', (event, { studentId, subject, packNumber,
     const activeTermConfig = db.prepare("SELECT academic_session, term FROM school_term_config WHERE id = 1").get() || {};
     const academic_session = (event && event.academic_session) || activeTermConfig.academic_session || '2026/2027';
     const term = (event && event.term) || activeTermConfig.term || 'First Term';
-    const passed = scoreNum >= 85 ? 1 : 0;
+    const passed = scoreNum >= 80 ? 1 : 0;
 
     ensureTermCalendarSchema(db);
     const calRow = db.prepare("SELECT is_closed FROM term_calendars WHERE academic_session = ? AND term = ?").get(academic_session, term);
@@ -5723,6 +5976,7 @@ ipcMain.handle('ils:set-verse-count', (event, { studentId, count }) => {
 // from grade entry dropdowns, attendance, and result queries.
 ipcMain.handle("teacher:deactivate", (event, { teacherId, is_active }) => {
   try {
+    ensureTeacherColumns();
     const db = database.getDb();
     if (!currentAdminSession || currentAdminSession.role_level < 5) {
       return { ok: false, error: 'Manager access required to deactivate a teacher.' };
@@ -5730,10 +5984,11 @@ ipcMain.handle("teacher:deactivate", (event, { teacherId, is_active }) => {
     const target = db.prepare("SELECT name FROM teachers WHERE id = ?").get(teacherId);
     if (!target) return { ok: false, error: 'Teacher not found.' };
     const newState = is_active ? 1 : 0;
-    db.prepare("UPDATE teachers SET is_active = ? WHERE id = ?").run(newState, teacherId);
+    db.prepare("UPDATE teachers SET is_active = ?, updated_at = ? WHERE id = ?").run(newState, new Date().toISOString(), teacherId);
     const action = newState === 1 ? 'REACTIVATE_TEACHER' : 'DEACTIVATE_TEACHER';
     const label  = newState === 1 ? 'Re-enabled' : 'Deactivated';
     if (currentAdminSession) db.prepare("INSERT INTO audit_logs (admin_id, action, target, details) VALUES (?, ?, 'teachers', ?)").run(currentAdminSession.id, action, `${label}: ${target.name} (${teacherId})`);
+    triggerImmediateRosterSync({ force: true });
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err.message };
@@ -5788,6 +6043,8 @@ ipcMain.handle("delete-student", (event, { id, forceDelete }) => {
       try { db.prepare("DELETE FROM ils_records        WHERE student_id = ?").run(id); } catch (_) {}
       try { db.prepare("DELETE FROM fee_adjustments    WHERE student_id = ?").run(id); } catch (_) {}
       try { db.prepare("DELETE FROM cbt_results        WHERE student_id = ?").run(id); } catch (_) {}
+      try { db.prepare("DELETE FROM subject_attendance WHERE student_id = ?").run(id); } catch (_) {}
+      try { db.prepare("DELETE FROM subject_attendance_agg WHERE student_id = ?").run(id); } catch (_) {}
       db.prepare("DELETE FROM students             WHERE id          = ?").run(id);
     })();
 
@@ -5798,10 +6055,8 @@ ipcMain.handle("delete-student", (event, { id, forceDelete }) => {
     }
     console.log(`[Dir] Student ${id} (${target.name}) permanently deleted by ${currentAdminSession.username}.`);
 
-    // Trigger immediate sync push so the deleted student is pruned from cloud within seconds
-    syncWorker.pushSchoolDelta().catch((err) => {
-      console.warn("[delete-student] Immediate sync push failed (non-fatal):", err.message);
-    });
+    // Trigger immediate sync push so the deleted student is pruned from cloud & school-website within seconds
+    triggerImmediateRosterSync({ deletedStudentIds: [id], force: true });
 
     return { ok: true };
   } catch (err) {
@@ -5826,10 +6081,8 @@ ipcMain.handle("student:deactivate", (event, { studentId, is_active }) => {
     const label  = newState === 1 ? 'Re-enabled' : 'Deactivated';
     if (currentAdminSession) db.prepare("INSERT INTO audit_logs (admin_id, action, target, details) VALUES (?, ?, 'students', ?)").run(currentAdminSession.id, action, `${label}: ${target.name} (${studentId})`);
 
-    // Trigger immediate sync push so deactivation status is pruned or restored on cloud immediately
-    syncWorker.pushSchoolDelta().catch((err) => {
-      console.warn("[student:deactivate] Immediate sync push failed (non-fatal):", err.message);
-    });
+    // Trigger immediate sync push so deactivation status is pruned or restored on cloud & school-website immediately
+    triggerImmediateRosterSync({ force: true });
 
     return { ok: true };
   } catch (err) {
@@ -6323,6 +6576,9 @@ ipcMain.handle("assets:clear", (event, { asset }) => {
     );
     
     console.log(`[Assets] Wiped all database records for ${asset}`);
+    if (asset === 'students' || asset === 'teachers') {
+      triggerImmediateRosterSync({ force: true });
+    }
     return { ok: true };
   } catch (err) {
     console.error(`[Assets] Clear error for ${asset}:`, err.message);
@@ -7904,6 +8160,11 @@ ipcMain.handle("query-results", (event, { scope, session, term, class_name, subj
       } catch (_) { return null; }
     })();
 
+    let deptMgrsForQuery = [];
+    try {
+      deptMgrsForQuery = db.prepare("SELECT * FROM department_managers ORDER BY id ASC").all() || [];
+    } catch (_) {}
+
     const results = students.map((stu) => {
       const records = getRecords.all(stu.id, session, term);
       const explicitSubjs = getExplicitSubjects.all(stu.id).map(r => r.subject);
@@ -7968,10 +8229,14 @@ ipcMain.handle("query-results", (event, { scope, session, term, class_name, subj
         daysAttended = attRow.days_attended;
       }
 
-      // Attendance score injection — aligns preview total_score/average and subject scores with PDF output.
-      // termCfgForExclude is already a full SELECT * row (widened above).
-      const _attWeight = Number(termCfgForExclude.attendance_score_weight) || 0;
-      const _inclAtt = termCfgForExclude.include_attendance_in_grades !== 0;
+      // Section-aware attendance score injection — aligns preview total_score/average with PDF output.
+      const secCfgForStudent = gradingConfigResolver.resolveSectionResultConfig({
+        className: fullClassName || stu.class_name,
+        departmentManagers: deptMgrsForQuery,
+        termConfig: termCfgForExclude,
+      });
+      const _attWeight = secCfgForStudent.attendanceWeight;
+      const _inclAtt = secCfgForStudent.includeAttendanceInGrades;
       const _showAtt = termCfgForExclude.show_attendance !== 0;
       let adjustedTotalScore = totalScore;
       let adjustedAvg = avg;
@@ -8436,8 +8701,14 @@ ipcMain.handle("get-form-teachers", () => {
 ipcMain.handle("set-form-teacher", (event, { class_name, teacher_id }) => {
   try {
     const db = database.getDb();
+    const nowIso = new Date().toISOString();
+    const prevRow = db.prepare(`SELECT teacher_id FROM form_teachers WHERE class_name = ?`).get(class_name);
     if (!teacher_id) {
       db.prepare(`DELETE FROM form_teachers WHERE class_name = ?`).run(class_name);
+      if (prevRow?.teacher_id) {
+        try { db.prepare(`UPDATE teachers SET updated_at = ? WHERE id = ?`).run(nowIso, prevRow.teacher_id); } catch (_) {}
+      }
+      triggerImmediateRosterSync();
       return { ok: true };
     }
     db.prepare(`
@@ -8445,6 +8716,11 @@ ipcMain.handle("set-form-teacher", (event, { class_name, teacher_id }) => {
       VALUES (?, ?)
       ON CONFLICT(class_name) DO UPDATE SET teacher_id = excluded.teacher_id
     `).run(class_name, teacher_id);
+    if (prevRow?.teacher_id && prevRow.teacher_id !== teacher_id) {
+      try { db.prepare(`UPDATE teachers SET updated_at = ? WHERE id = ?`).run(nowIso, prevRow.teacher_id); } catch (_) {}
+    }
+    try { db.prepare(`UPDATE teachers SET updated_at = ? WHERE id = ?`).run(nowIso, teacher_id); } catch (_) {}
+    triggerImmediateRosterSync();
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err.message };
@@ -8514,10 +8790,22 @@ ipcMain.handle("save-identity", (event, newIdentity) => {
 ipcMain.handle("flags:get", () => {
   try {
     const db = database.getDb();
-    const row = db.prepare("SELECT value FROM app_settings WHERE key = 'feature_results_dispatch'").get();
-    return { ok: true, results_dispatch_active: row?.value === '1' };
+    const readKey = (k) => db.prepare("SELECT value FROM app_settings WHERE key = ?").get(k)?.value ?? null;
+    return {
+      ok: true,
+      results_dispatch_active: readKey('feature_results_dispatch') === '1',
+      pulse_free_quota:        Number(readKey('feature_pulse_free_quota') || 0),
+      pulse_free_session:      readKey('feature_pulse_free_session') || null,
+      pulse_free_term:         readKey('feature_pulse_free_term') || null,
+    };
   } catch (err) {
-    return { ok: true, results_dispatch_active: false };
+    return {
+      ok: true,
+      results_dispatch_active: false,
+      pulse_free_quota:        0,
+      pulse_free_session:      null,
+      pulse_free_term:         null,
+    };
   }
 });
 
@@ -11888,8 +12176,15 @@ function createWindow() {
         if (lastBriefing !== dateStr) {
           try {
             console.log("[Guardian Shield] Compiling Morning Briefing...");
-            const studentCount = db.prepare("SELECT COUNT(*) as c FROM students").get().c;
-            const attendance = db.prepare("SELECT COUNT(*) as c FROM daily_attendance WHERE date = ? AND status='Present'").get(dateStr).c;
+            const studentCount = db.prepare("SELECT COUNT(*) as c FROM students WHERE COALESCE(is_active, 1) = 1").get().c;
+            const attendance = db.prepare(`
+              SELECT COUNT(DISTINCT da.student_id) as c
+              FROM daily_attendance da
+              JOIN students s ON s.id = da.student_id
+              WHERE COALESCE(s.is_active, 1) = 1
+                AND da.date = ?
+                AND LOWER(TRIM(da.status)) IN ('present', 'late')
+            `).get(dateStr).c;
             
             const stats = {
                 studentCount,

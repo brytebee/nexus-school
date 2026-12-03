@@ -58,12 +58,15 @@ const STATE = Object.freeze({
   AWAITING_EXTRAS_SELECTION: "AWAITING_EXTRAS_SELECTION",
 });
 
-function createSession(students, termConfig, schoolName) {
+function createSession(students, termConfig, schoolName, parentPhone = null) {
   return {
     state: STATE.MENU,
     students,
     termConfig,
     schoolName,
+    parentPhone,
+    pendingPinCode: null,
+    accessCheck: null,
     menuChoice: null, // 'result' | 'attendance' | 'fees'
     scope: null,      // 'term' | 'year' | 'specific'
     timeoutId: null,
@@ -662,15 +665,24 @@ function buildMainMenu(schoolName) {
   );
 }
 
-function buildScopeMenu(menuChoice, termConfig) {
+function buildScopeMenu(menuChoice, termConfig, accessCheck = null) {
   const icons = { result: "📊", attendance: "📅", fees: "💳" };
   const labels = { result: "Results", attendance: "Attendance", fees: "Fee Status" };
+  const quotaNote =
+    menuChoice === "result" &&
+    accessCheck &&
+    !accessCheck.pin_valid &&
+    Number(accessCheck.free_quota_remaining || 0) > 0 &&
+    accessCheck.granted_term
+      ? `\n\n🎟️ _Complimentary access (${accessCheck.free_quota_remaining} check${accessCheck.free_quota_remaining === 1 ? "" : "s"} left) covers *${accessCheck.granted_term}* (${accessCheck.granted_session || termConfig.academic_session})._`
+      : "";
   return (
     `${icons[menuChoice]} *${labels[menuChoice]} — Select Period*\n${DIV}\n` +
     `*1.* Current Term _(${termConfig.term}, ${termConfig.academic_session})_\n` +
     `*2.* Full Academic Year _(${termConfig.academic_session})_\n` +
     `*3.* Choose a specific term\n\n` +
-    `_Reply with 1, 2, or 3._`
+    `_Reply with 1, 2, or 3._` +
+    quotaNote
   );
 }
 
@@ -684,7 +696,7 @@ function buildTermMenu() {
   );
 }
 
-// ─── Result PIN Gate ───────────────────────────────────────────────────────────
+// ─── Result PIN & Complimentary Quota Gate ────────────────────────────────────
 
 function _getBotApiBase() {
   const override = process.env.NEXUS_API_URL;
@@ -698,39 +710,158 @@ function _getBotApiBase() {
   return "https://api.nexusos.com.ng";
 }
 
-/**
- * Checks nexus-api to see if the parent has a valid unconsumed ResultPin.
- * If consume=true and valid, the PIN use_count is incremented atomically on the server.
- * Returns { valid: boolean, uses_left?: number }.
- * Never throws — if the network call fails, defaults to { valid: false, offline: true }.
- */
-async function hasValidResultPin(db, phone, consume = false, pinCode = null) {
+function _getSchoolCloudId(db) {
   try {
-    const schoolCloudId = (() => {
-      try {
-        const row = db.prepare("SELECT value FROM app_settings WHERE key='school_cloud_id'").get();
-        return row?.value ?? null;
-      } catch (_) { return null; }
-    })();
+    const row = db.prepare("SELECT value FROM app_settings WHERE key='school_cloud_id'").get();
+    return row?.value ?? null;
+  } catch (_) {
+    return null;
+  }
+}
 
-    if (!schoolCloudId) return { valid: false, reason: "no_cloud_id" };
+function _getBotAuthHeaders(db, extra = {}) {
+  const headers = { ...extra };
+  const nexusSecret = process.env.NEXUS_API_SECRET ?? "";
+  if (nexusSecret) headers["x-nexus-secret"] = nexusSecret;
+  try {
+    const tokenRow = db.prepare("SELECT value FROM app_settings WHERE key = 'nexus_sync_token'").get();
+    const hwRow    = db.prepare("SELECT value FROM app_settings WHERE key = 'hardware_id'").get();
+    const syncToken = tokenRow?.value || hwRow?.value || "";
+    if (syncToken) headers["x-nexus-sync-token"] = syncToken;
+  } catch (_) {}
+  return headers;
+}
 
-    const nexusSecret = process.env.NEXUS_API_SECRET ?? "";
-    let url = `${_getBotApiBase()}/api/result-pins?school_id=${encodeURIComponent(schoolCloudId)}&phone=${encodeURIComponent(phone)}&consume=${consume}`;
-    if (pinCode) {
-      url += `&pin_code=${encodeURIComponent(pinCode)}`;
-    }
+function _normalizeTermStr(v) {
+  return String(v || "").trim().toLowerCase().replace(/\s+/g, " ");
+}
 
-    const res = await fetch(url, {
-      headers: { "x-nexus-secret": nexusSecret },
+/**
+ * Pure check enforcing that free quota access without a paid PIN only unlocks
+ * the exact granted term/session (never Full Year or other terms).
+ */
+function validateResultScopeAccess(accessCheck, targetSession, targetTerm, scope) {
+  if (accessCheck?.pin_valid) return { ok: true };
+  if (!accessCheck || (!accessCheck.allowed && !accessCheck.valid)) {
+    return { ok: false, reason: accessCheck?.reason || "unauthorized" };
+  }
+  if (scope === "year") {
+    return { ok: false, reason: "year_not_covered" };
+  }
+  const gSession = _normalizeTermStr(accessCheck.granted_session);
+  const gTerm    = _normalizeTermStr(accessCheck.granted_term);
+  const tSession = _normalizeTermStr(targetSession);
+  const tTerm    = _normalizeTermStr(targetTerm);
+  if (gSession && tSession && gSession !== tSession) {
+    return { ok: false, reason: "term_mismatch" };
+  }
+  if (gTerm && tTerm && gTerm !== tTerm) {
+    return { ok: false, reason: "term_mismatch" };
+  }
+  return { ok: true };
+}
+
+function formatBlockedResultPrompt(accessCheck) {
+  if (accessCheck?.offline) {
+    return "⚠️ Could not verify your result access right now (network unavailable). Please try again shortly.";
+  }
+  if (accessCheck?.reason === "bound_to_other_term" && accessCheck?.error) {
+    return `🔒 *Result PIN Already Used*\n\n${accessCheck.error}\n\nReply *0* to return to the main menu.`;
+  }
+  if (accessCheck?.reason === "term_mismatch" && accessCheck?.granted_term) {
+    return (
+      `🔒 *Result Check Requires a PIN*\n\n` +
+      `Complimentary checks apply only to *${accessCheck.granted_term} (${accessCheck.granted_session || ""})*.\n` +
+      `Purchase a Result Checker PIN for other terms.\n\n` +
+      `👉 Visit your school's website and tap *Generate PIN → Result Checker PIN*.\n\n` +
+      `Reply *0* to return to the main menu.`
+    );
+  }
+  if (accessCheck?.free_exhausted) {
+    const termNote = accessCheck.granted_term ? ` for *${accessCheck.granted_term}*` : "";
+    return (
+      `🔒 *Result Check Requires a PIN*\n\n` +
+      `You have used your complimentary result check(s)${termNote}.\n` +
+      `Purchase a Result Checker PIN to continue checking results.\n\n` +
+      `👉 Visit your school's website and tap *Generate PIN → Result Checker PIN*.\n\n` +
+      `Reply *0* to return to the main menu.`
+    );
+  }
+  return (
+    `🔒 *Result Check Requires a PIN*\n\n` +
+    `Purchase a Result Checker PIN to view academic results.\n\n` +
+    `👉 Visit your school's website and tap *Generate PIN → Result Checker PIN*.\n\n` +
+    `Reply *0* to return to the main menu.`
+  );
+}
+
+/**
+ * Read-only eligibility check across Nexus Pulse free term quota + ResultPin.
+ */
+async function checkResultAccess(db, phone, opts = {}) {
+  try {
+    const schoolCloudId = _getSchoolCloudId(db);
+    if (!schoolCloudId) return { valid: false, allowed: false, reason: "no_cloud_id" };
+
+    const params = new URLSearchParams({
+      school_id: schoolCloudId,
+      phone:     String(phone || ""),
+      consume:   "false",
+    });
+    if (opts.pinCode)         params.set("pin_code", opts.pinCode);
+    if (opts.academicSession) params.set("academic_session", opts.academicSession);
+    if (opts.term)            params.set("term", opts.term);
+    if (opts.scope)           params.set("scope", opts.scope);
+
+    const res = await fetch(`${_getBotApiBase()}/api/result-pins?${params.toString()}`, {
+      headers: _getBotAuthHeaders(db),
       signal: AbortSignal.timeout(8000),
     });
 
-    if (!res.ok) return { valid: false, reason: "api_error" };
+    if (!res.ok) return { valid: false, allowed: false, reason: "api_error" };
     return await res.json();
   } catch (_) {
-    return { valid: false, offline: true };
+    return { valid: false, allowed: false, offline: true };
   }
+}
+
+/**
+ * Atomically consumes 1 result check (Free Term Quota first, else ResultPin).
+ */
+async function consumeResultAccess(db, phone, opts = {}) {
+  try {
+    const schoolCloudId = _getSchoolCloudId(db);
+    if (!schoolCloudId) return { valid: false, allowed: false, reason: "no_cloud_id" };
+
+    const res = await fetch(`${_getBotApiBase()}/api/pulse/result-access/consume`, {
+      method:  "POST",
+      headers: _getBotAuthHeaders(db, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        school_id:        schoolCloudId,
+        phone:            String(phone || ""),
+        pin_code:         opts.pinCode ?? null,
+        academic_session: opts.academicSession ?? null,
+        term:             opts.term ?? null,
+        scope:            opts.scope ?? null,
+        student_id:       opts.studentId ?? null,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!res.ok) return { valid: false, allowed: false, reason: "api_error" };
+    return await res.json();
+  } catch (_) {
+    return { valid: false, allowed: false, offline: true };
+  }
+}
+
+/**
+ * Legacy-compatible helper: delegates to checkResultAccess / consumeResultAccess.
+ */
+async function hasValidResultPin(db, phone, consume = false, pinCode = null, opts = {}) {
+  return consume
+    ? consumeResultAccess(db, phone, { pinCode, ...opts })
+    : checkResultAccess(db, phone, { pinCode, ...opts });
 }
 
 // ─── Data Fetchers ─────────────────────────────────────────────────────────────
@@ -747,17 +878,29 @@ function queryResults(db, studentId, academicSession, term) {
 }
 
 function queryAttendance(db, studentId, academicSession, term) {
-  const base = "FROM daily_attendance WHERE student_id=? AND academic_session=?";
-  const termClause = term ? " AND term=?" : "";
+  const base = "FROM daily_attendance WHERE student_id=? AND LOWER(TRIM(COALESCE(academic_session, ''))) = LOWER(TRIM(?))";
+  const termClause = term ? " AND LOWER(TRIM(COALESCE(term, ''))) = LOWER(TRIM(?))" : "";
   const args = term ? [studentId, academicSession, term] : [studentId, academicSession];
 
-  const present = db.prepare(`SELECT COUNT(*) as c ${base}${termClause} AND status='Present'`).get(...args).c;
-  const total   = db.prepare(`SELECT COUNT(*) as c ${base}${termClause}`).get(...args).c;
+  let present = db.prepare(`SELECT COUNT(*) as c ${base}${termClause} AND LOWER(TRIM(status)) IN ('present', 'late')`).get(...args).c;
+  let total   = db.prepare(`SELECT COUNT(*) as c ${base}${termClause}`).get(...args).c;
 
   // Fetch absent dates for the report
   const absentRows = db.prepare(
-    `SELECT date, term ${base}${termClause} AND status='Absent' ORDER BY date`
+    `SELECT date, term ${base}${termClause} AND LOWER(TRIM(status))='absent' ORDER BY date`
   ).all(...args);
+
+  // Fallback to term summary table if daily roll calls are empty
+  if (total === 0) {
+    try {
+      const saBase = "FROM student_attendance WHERE student_id=? AND LOWER(TRIM(COALESCE(academic_session, ''))) = LOWER(TRIM(?))";
+      const saRow = db.prepare(`SELECT days_attended, total_days ${saBase}${termClause}`).get(...args);
+      if (saRow && Number(saRow.total_days || 0) > 0) {
+        present = Number(saRow.days_attended || 0);
+        total = Number(saRow.total_days || 0);
+      }
+    } catch (_) {}
+  }
 
   let tier = process.env.DEV_MOCK_TIER || "Gold";
   try {
@@ -767,7 +910,7 @@ function queryAttendance(db, studentId, academicSession, term) {
 
   let subjectAggRows = [];
   if (tier === "Diamond") {
-     const subBase = "FROM subject_attendance_agg WHERE student_id=? AND academic_session=?";
+     const subBase = "FROM subject_attendance_agg WHERE student_id=? AND LOWER(TRIM(COALESCE(academic_session, ''))) = LOWER(TRIM(?))";
      subjectAggRows = db.prepare(
        `SELECT subject_name, total_classes, classes_attended, term ${subBase}${termClause} ORDER BY subject_name`
      ).all(...args);
@@ -843,25 +986,30 @@ async function sendResults(msg, session, termOverride = null) {
     ? `Full Year ${termConfig.academic_session}`
     : `${activeTerm}, ${termConfig.academic_session}`;
 
+  let tier = 'Gold';
+  try {
+    const s = db.prepare("SELECT value FROM app_settings WHERE key='license_payload'").get();
+    if (s) tier = JSON.parse(s.value).tier || 'Gold';
+  } catch(e) {}
+
+  // Phase 1: Evaluate Fee Gate & published records BEFORE consuming free quota or PIN.
+  const preNotices = [];
+  const deliverables = [];
+
   for (const student of students) {
-    // ── Fee Gate (Gold / Diamond only — Silver is exempt) ──────────────────
-    let tier = 'Gold';
-    try {
-      const s = db.prepare("SELECT value FROM app_settings WHERE key='license_payload'").get();
-      if (s) tier = JSON.parse(s.value).tier || 'Gold';
-    } catch(e) {}
     if (tier !== 'Silver') {
       try {
         const termForGate = scope === 'year' ? null : activeTerm;
         const gate = _isPulseFeeGated(db, student.id, termConfig.academic_session, termForGate);
         if (gate.gated) {
           const fmt = (n) => Number(n||0).toLocaleString('en-NG', {minimumFractionDigits:0});
-          const feeMsg = `👤 *${student.name}* — ${student.class_name}\n` +
+          preNotices.push(
+            `👤 *${student.name}* — ${student.class_name}\n` +
             `🔒 *Results Withheld — Outstanding Fee Balance*\n` +
             `   Balance: *₦${fmt(gate.balance)}*\n` +
             `Please contact the school bursar to clear fees and unlock your results.\n\n` +
-            `Reply *0* for Main Menu.`;
-          await msg.reply(feeMsg);
+            `Reply *0* for Main Menu.`
+          );
           continue;
         }
       } catch(feeErr) {
@@ -871,11 +1019,41 @@ async function sendResults(msg, session, termOverride = null) {
 
     const records = queryResults(db, student.id, termConfig.academic_session, scope === "year" ? null : activeTerm);
     if (records.length === 0) {
-      await msg.reply(`👤 *${student.name}* (${student.class_name})\n_No results available for ${periodLabel}._\n\nReply *0* for Main Menu.`);
+      preNotices.push(`👤 *${student.name}* (${student.class_name})\n_No results available for ${periodLabel}._\n\nReply *0* for Main Menu.`);
       continue;
     }
 
-    // Attempt official PDF compilation and document dispatch
+    deliverables.push({ student, records });
+  }
+
+  for (const notice of preNotices) {
+    await msg.reply(notice);
+  }
+
+  // Nothing deliverable (all owing fees or no results published): preserve free check & PIN
+  if (deliverables.length === 0) {
+    session.pendingPinCode = null;
+    return;
+  }
+
+  // Phase 2: Consume ONE access count atomically now that >= 1 child will receive results
+  const parentPhone = session.parentPhone || getMatchableDigits(msg.from);
+  const access = await consumeResultAccess(db, parentPhone, {
+    pinCode:         session.pendingPinCode || null,
+    academicSession: termConfig.academic_session,
+    term:            scope === "year" ? null : activeTerm,
+    scope,
+    studentId:       deliverables[0]?.student?.id,
+  });
+  session.pendingPinCode = null;
+
+  if (!access?.allowed) {
+    await msg.reply(formatBlockedResultPrompt(access));
+    return;
+  }
+
+  // Phase 3: Compile and dispatch PDF (or portal link fallback) for each deliverable child
+  for (const { student, records } of deliverables) {
     let pdfSent = false;
     if (_resultDispatcher?.compileStudentPdf && _reportAssembler?.assembleStudentsForReport) {
       try {
@@ -918,7 +1096,6 @@ async function sendResults(msg, session, termOverride = null) {
       }
     }
 
-    // If PDF was not dispatched (e.g. printToPDF unavailable), send executive summary + portal link
     if (!pdfSent) {
       let total = 0;
       for (const r of records) total += Number(r.score || 0);
@@ -939,6 +1116,18 @@ async function sendResults(msg, session, termOverride = null) {
         `Reply *0* for Main Menu.`;
       await msg.reply(summaryText);
     }
+  }
+
+  // Phase 4: Notify parent of remaining complimentary checks (or final check notice)
+  if (access.source === "free_quota") {
+    const termLabel = access.granted_term || activeTerm;
+    const footerMsg = access.free_quota_remaining > 0
+      ? `🎟️ _Complimentary access used: *${access.free_quota_remaining}* free check${access.free_quota_remaining === 1 ? "" : "s"} remaining for ${termLabel}._`
+      : `🎟️ _Complimentary access used. That was your final free check for ${termLabel}; future result requests require a Result Checker PIN._`;
+    await msg.reply(footerMsg);
+  } else if (access.source === "pin") {
+    const left = access.pin_uses_left ?? 0;
+    await msg.reply(`🔑 _Result PIN verified (${left} check${left === 1 ? "" : "s"} remaining)._`);
   }
 }
 
@@ -1331,6 +1520,27 @@ async function sendOptionalExtras(msg, session, matchable) {
 }
 
 
+/**
+ * Shared entry handler for Result checks from natural-language/PIN detection or Main Menu.
+ * Checks eligibility read-only without consuming until delivery succeeds.
+ */
+async function enterResultMenuFlow(msg, session, matchable, pinCandidate = null) {
+  const db = database.getDb();
+  const accessCheck = await checkResultAccess(db, matchable, { pinCode: pinCandidate });
+  if (!accessCheck.allowed && !accessCheck.valid) {
+    await msg.reply(formatBlockedResultPrompt(accessCheck));
+    session.menuChoice = null;
+    session.state = STATE.MENU;
+    setSession(matchable, session);
+    return;
+  }
+  session.pendingPinCode = pinCandidate;
+  session.accessCheck    = accessCheck;
+  session.state          = STATE.SCOPE;
+  setSession(matchable, session);
+  await msg.reply(buildScopeMenu("result", session.termConfig, accessCheck));
+}
+
 // ─── Main Message Handler (State Machine) ──────────────────────────────────────
 async function handleMessage(msg) {
   // Allow media messages even when body is empty (needed for receipt photo uploads)
@@ -1507,12 +1717,15 @@ async function handleMessage(msg) {
     } catch (_) { /* table not yet migrated — use default */ }
 
     if (!session) {
-      session = createSession(students, termConfig, schoolName);
+      session = createSession(students, termConfig, schoolName, matchable);
       setSession(matchable, session);
-    } else if (students.length > 0 && students.length !== (session.students || []).length) {
-      // Refresh the student list if siblings were added/removed or a previous
-      // session was created before the phone-normalisation fix.
-      session.students = students;
+    } else {
+      session.parentPhone = matchable;
+      if (students.length > 0 && students.length !== (session.students || []).length) {
+        // Refresh the student list if siblings were added/removed or a previous
+        // session was created before the phone-normalisation fix.
+        session.students = students;
+      }
       setSession(matchable, session);
     }
 
@@ -1557,18 +1770,7 @@ async function handleMessage(msg) {
         return;
       }
       if (inferredChoice === "result") {
-        const db2 = database.getDb();
-        const pinCheck = await hasValidResultPin(db2, matchable, true, looksLikePin ? trimmedText : null);
-        if (!pinCheck.valid) {
-          const pinMsg = pinCheck.offline
-            ? "⚠️ Could not verify your result access PIN (network unavailable). Please try again shortly."
-            : `🔒 *Result Check Requires a PIN*\n\nPurchase a Result Checker PIN to view academic results.\n\n👉 Visit your school's website and tap *Generate PIN → Result Checker PIN*.\n\nReply *0* to return to the main menu.`;
-          await msg.reply(pinMsg);
-          return;
-        }
-        session.state = STATE.SCOPE;
-        setSession(matchable, session);
-        await msg.reply(buildScopeMenu(inferredChoice, session.termConfig));
+        await enterResultMenuFlow(msg, session, matchable, looksLikePin ? trimmedText : null);
         return;
       }
       if (inferredChoice === "attendance") {
@@ -1649,21 +1851,7 @@ async function handleMessage(msg) {
     }
 
     if (choice === "result") {
-      const dbPin = database.getDb();
-      const pinCheck = await hasValidResultPin(dbPin, matchable, true);
-      if (!pinCheck.valid) {
-        const pinMsg = pinCheck.offline
-          ? "⚠️ Could not verify your result access PIN (network unavailable). Please try again shortly."
-          : `🔒 *Result Check Requires a PIN*\n\nPurchase a Result Checker PIN to view academic results.\n\n👉 Visit your school's website and tap *Generate PIN → Result Checker PIN*.\n\nReply *0* to return to the main menu.`;
-        await msg.reply(pinMsg);
-        session.menuChoice = null;
-        session.state = STATE.MENU;
-        setSession(matchable, session);
-        return;
-      }
-      session.state = STATE.SCOPE;
-      setSession(matchable, session);
-      await msg.reply(buildScopeMenu(choice, session.termConfig));
+      await enterResultMenuFlow(msg, session, matchable, null);
       return;
     }
 
@@ -1674,19 +1862,46 @@ async function handleMessage(msg) {
   }
 
   // ── STATE: SCOPE — waiting for period selection (1, 2, 3) ───────────────────
-  if (session.state === STATE.SCOPE) {
-    const deliver = async (scope, termOverride = null) => {
-      session.scope = scope;
-      if (session.menuChoice === "result") await sendResults(msg, session, termOverride);
-      else await sendAttendance(msg, session, termOverride);
-      session.state = STATE.MENU;
-      setSession(matchable, session);
-    };
+  const deliverPeriodSelection = async (scope, termOverride = null) => {
+    session.scope = scope;
+    if (session.menuChoice === "result") {
+      const targetTerm = scope === "year" ? null : (termOverride ?? session.termConfig.term);
+      const scopeGuard = validateResultScopeAccess(
+        session.accessCheck,
+        session.termConfig.academic_session,
+        targetTerm,
+        scope
+      );
+      if (!scopeGuard.ok) {
+        if (scopeGuard.reason === "year_not_covered" && session.accessCheck?.granted_term) {
+          await msg.reply(
+            `🔒 *Full Academic Year Requires a PIN*\n\n` +
+            `Complimentary access only covers *${session.accessCheck.granted_term} (${session.accessCheck.granted_session || session.termConfig.academic_session})*.\n\n` +
+            `Reply *1* for Current Term, or purchase a Result Checker PIN for full-year transcripts. Reply *0* for Main Menu.`
+          );
+          session.state = STATE.SCOPE;
+          setSession(matchable, session);
+          return false;
+        }
+        await msg.reply(formatBlockedResultPrompt({ ...session.accessCheck, reason: scopeGuard.reason }));
+        session.state = STATE.MENU;
+        setSession(matchable, session);
+        return false;
+      }
+      await sendResults(msg, session, termOverride);
+    } else {
+      await sendAttendance(msg, session, termOverride);
+    }
+    session.state = STATE.MENU;
+    setSession(matchable, session);
+    return true;
+  };
 
+  if (session.state === STATE.SCOPE) {
     if (numericInput === 1) {
-      await deliver("term");
+      await deliverPeriodSelection("term");
     } else if (numericInput === 2) {
-      await deliver("year");
+      await deliverPeriodSelection("year");
     } else if (numericInput === 3) {
       session.state = STATE.TERM_SELECT;
       setSession(matchable, session);
@@ -1707,10 +1922,7 @@ async function handleMessage(msg) {
       return;
     }
 
-    session.scope = "specific";
-    clearSession(matchable);
-    if (session.menuChoice === "result") await sendResults(msg, session, chosenTerm);
-    else await sendAttendance(msg, session, chosenTerm);
+    await deliverPeriodSelection("specific", chosenTerm);
     return;
   }
 
@@ -2825,8 +3037,13 @@ module.exports = {
   sendPoliciesAndFaq,
   sendOptionalExtras,
 
-  // ── Phone Normalisation Exports (for unit testing) ────────────────────────────
+  // ── Phone Normalisation & Access Gate Exports (for unit testing) ──────────────
   getMatchableDigits,
   findStudentsByPhone,
+  validateResultScopeAccess,
+  formatBlockedResultPrompt,
+  checkResultAccess,
+  consumeResultAccess,
+  queryAttendance,
 };
 

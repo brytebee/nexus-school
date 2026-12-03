@@ -18,6 +18,13 @@ interface DepartmentManagerItem {
   manager_title: string;
   manager_name: string;
   sign_base64?: string | null;
+  grading_scale?: string | null;
+}
+
+interface SectionScoreComponent {
+  key: string;
+  label: string;
+  max: number;
 }
 
 const identityTemplateObj = {
@@ -104,6 +111,16 @@ export function Settings({ onResetSuccess, onTabChange }: SettingsProps) {
   const [deptManagerTitle, setDeptManagerTitle] = useState('Principal');
   const [deptManagerName, setDeptManagerName] = useState('');
   const [deptSignBase64, setDeptSignBase64] = useState<string | undefined>(undefined);
+  const [deptResultMode, setDeptResultMode] = useState<'inherit' | 'custom'>('inherit');
+  const [deptComponents, setDeptComponents] = useState<SectionScoreComponent[]>([
+    { key: 'CA1', label: 'C.A. 1', max: 10 },
+    { key: 'CA2', label: 'C.A. 2', max: 10 },
+    { key: 'Exam', label: 'Exam', max: 80 },
+  ]);
+  const [deptShowPosition, setDeptShowPosition] = useState<'inherit' | 'show' | 'hide'>('inherit');
+  const [deptIncludeAttendance, setDeptIncludeAttendance] = useState<'inherit' | 'include' | 'exclude'>('inherit');
+  const [deptAttendanceWeight, setDeptAttendanceWeight] = useState<string>('');
+  const [deptPreservedScale, setDeptPreservedScale] = useState<any[] | null>(null);
 
   const loadDeptManagers = async () => {
     try {
@@ -148,16 +165,70 @@ export function Settings({ onResetSuccess, onTabChange }: SettingsProps) {
     }
   };
 
+  const parseDeptGradingScale = (rawScale?: string | null) => {
+    if (!rawScale) return { scale: null as any[] | null, components: null as SectionScoreComponent[] | null, showPosition: null as boolean | null, includeAttendanceInGrades: null as boolean | null, attendanceWeight: null as number | null };
+    try {
+      const parsed = typeof rawScale === 'string' ? JSON.parse(rawScale) : rawScale;
+      if (Array.isArray(parsed)) {
+        return { scale: parsed, components: null, showPosition: null, includeAttendanceInGrades: null, attendanceWeight: null };
+      }
+      if (parsed && typeof parsed === 'object') {
+        const comps = Array.isArray(parsed.components)
+          ? parsed.components.filter((c: any) => c && c.key && Number(c.max) > 0).map((c: any) => ({ key: String(c.key), label: String(c.label || c.key), max: Number(c.max) }))
+          : null;
+        return {
+          scale: Array.isArray(parsed.scale) && parsed.scale.length > 0 ? parsed.scale : null,
+          components: comps && comps.length > 0 ? comps : null,
+          showPosition: typeof parsed.showPosition === 'boolean' ? parsed.showPosition : null,
+          includeAttendanceInGrades: typeof parsed.includeAttendanceInGrades === 'boolean' ? parsed.includeAttendanceInGrades : null,
+          attendanceWeight: parsed.attendanceWeight !== undefined && parsed.attendanceWeight !== null && Number.isFinite(Number(parsed.attendanceWeight))
+            ? Number(parsed.attendanceWeight)
+            : null,
+        };
+      }
+    } catch (_) {}
+    return { scale: null, components: null, showPosition: null, includeAttendanceInGrades: null, attendanceWeight: null };
+  };
+
   const handleSaveDeptManager = async () => {
     if (!deptSectionName.trim()) {
       alert('Section name is required (e.g. Secondary, Primary, Nursery).');
       return;
     }
+    const validComps = deptComponents
+      .map((c) => ({ key: c.key.trim(), label: (c.label || c.key).trim(), max: Number(c.max) || 0 }))
+      .filter((c) => c.key.length > 0 && c.max > 0);
+    if (deptResultMode === 'custom' && validComps.length === 0) {
+      alert('Please configure at least one valid score component (e.g. Exam: 100) for Custom Assessment Mode.');
+      return;
+    }
+
     const api = (window as any).electronAPI;
     const prefixes = deptClassPrefixes
       .split(',')
       .map((p) => p.trim())
       .filter((p) => p.length > 0);
+
+    const hasResultOverrides =
+      deptResultMode === 'custom' ||
+      deptShowPosition !== 'inherit' ||
+      deptIncludeAttendance !== 'inherit' ||
+      deptAttendanceWeight.trim() !== '';
+
+    let gradingScaleStr: string | null = null;
+    if (hasResultOverrides) {
+      const obj: Record<string, any> = {};
+      if (deptPreservedScale && deptPreservedScale.length > 0) obj.scale = deptPreservedScale;
+      if (deptResultMode === 'custom') obj.components = validComps;
+      if (deptShowPosition !== 'inherit') obj.showPosition = deptShowPosition === 'show';
+      if (deptIncludeAttendance !== 'inherit') obj.includeAttendanceInGrades = deptIncludeAttendance === 'include';
+      if (deptAttendanceWeight.trim() !== '' && Number.isFinite(Number(deptAttendanceWeight))) {
+        obj.attendanceWeight = Math.max(0, Number(deptAttendanceWeight));
+      }
+      gradingScaleStr = JSON.stringify(obj);
+    } else if (deptPreservedScale && deptPreservedScale.length > 0) {
+      gradingScaleStr = JSON.stringify(deptPreservedScale);
+    }
 
     const payload = {
       id: editingDeptMgr?.id,
@@ -166,6 +237,7 @@ export function Settings({ onResetSuccess, onTabChange }: SettingsProps) {
       manager_title: deptManagerTitle.trim() || 'Principal',
       manager_name: deptManagerName.trim(),
       sign_base64: deptSignBase64 || null,
+      grading_scale: gradingScaleStr,
     };
 
     const res = api?.saveDepartmentManager ? await api.saveDepartmentManager(payload) : await api?.invoke?.('department-managers:save', payload);
@@ -177,6 +249,11 @@ export function Settings({ onResetSuccess, onTabChange }: SettingsProps) {
       setDeptManagerTitle('Principal');
       setDeptManagerName('');
       setDeptSignBase64(undefined);
+      setDeptResultMode('inherit');
+      setDeptShowPosition('inherit');
+      setDeptIncludeAttendance('inherit');
+      setDeptAttendanceWeight('');
+      setDeptPreservedScale(null);
       loadDeptManagers();
     } else {
       alert(res?.error || 'Failed to save department manager.');
@@ -199,6 +276,16 @@ export function Settings({ onResetSuccess, onTabChange }: SettingsProps) {
     setDeptManagerTitle('Principal');
     setDeptManagerName('');
     setDeptSignBase64(undefined);
+    setDeptResultMode('inherit');
+    setDeptComponents([
+      { key: 'CA1', label: 'C.A. 1', max: 10 },
+      { key: 'CA2', label: 'C.A. 2', max: 10 },
+      { key: 'Exam', label: 'Exam', max: 80 },
+    ]);
+    setDeptShowPosition('inherit');
+    setDeptIncludeAttendance('inherit');
+    setDeptAttendanceWeight('');
+    setDeptPreservedScale(null);
     setShowDeptMgrModal(true);
   };
 
@@ -216,6 +303,22 @@ export function Settings({ onResetSuccess, onTabChange }: SettingsProps) {
     setDeptManagerTitle(mgr.manager_title || 'Principal');
     setDeptManagerName(mgr.manager_name || '');
     setDeptSignBase64(mgr.sign_base64 || undefined);
+    const parsedCfg = parseDeptGradingScale(mgr.grading_scale);
+    setDeptPreservedScale(parsedCfg.scale);
+    if (parsedCfg.components && parsedCfg.components.length > 0) {
+      setDeptResultMode('custom');
+      setDeptComponents(parsedCfg.components);
+    } else {
+      setDeptResultMode('inherit');
+      setDeptComponents([
+        { key: 'CA1', label: 'C.A. 1', max: 10 },
+        { key: 'CA2', label: 'C.A. 2', max: 10 },
+        { key: 'Exam', label: 'Exam', max: 80 },
+      ]);
+    }
+    setDeptShowPosition(parsedCfg.showPosition === true ? 'show' : parsedCfg.showPosition === false ? 'hide' : 'inherit');
+    setDeptIncludeAttendance(parsedCfg.includeAttendanceInGrades === true ? 'include' : parsedCfg.includeAttendanceInGrades === false ? 'exclude' : 'inherit');
+    setDeptAttendanceWeight(parsedCfg.attendanceWeight !== null ? String(parsedCfg.attendanceWeight) : '');
     setShowDeptMgrModal(true);
   };
   const [showMasterIp, setShowMasterIp] = useState(false);
@@ -2088,11 +2191,22 @@ export function Settings({ onResetSuccess, onTabChange }: SettingsProps) {
                           <div style={{ width: '32px', height: '32px', borderRadius: '4px', background: 'rgba(255,255,255,0.1)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '14px' }}>✍️</div>
                         )}
                         <div>
-                          <div style={{ fontWeight: '700', fontSize: '13px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <div style={{ fontWeight: '700', fontSize: '13px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                             <span>{mgr.section_name}</span>
                             <span style={{ fontSize: '10px', padding: '2px 6px', borderRadius: '4px', background: 'rgba(0,229,255,0.15)', color: '#00e5ff' }}>
                               {mgr.manager_title}: {mgr.manager_name || '—'}
                             </span>
+                            {(() => {
+                              const parsed = parseDeptGradingScale(mgr.grading_scale);
+                              if (parsed.components && parsed.components.length > 0) {
+                                return (
+                                  <span style={{ fontSize: '10px', padding: '2px 6px', borderRadius: '4px', background: 'rgba(16,185,129,0.15)', color: '#34d399' }}>
+                                    {parsed.components.map((c) => `${c.label || c.key} (${c.max})`).join(' + ')}
+                                  </span>
+                                );
+                              }
+                              return null;
+                            })()}
                           </div>
                           <div style={{ fontSize: '11px', color: 'var(--text-dim)', marginTop: '2px' }}>
                             Class prefixes: <code>{prefixesDisplay || 'None'}</code>
@@ -2125,9 +2239,9 @@ export function Settings({ onResetSuccess, onTabChange }: SettingsProps) {
           {/* Department Manager Edit/Add Modal */}
           {showDeptMgrModal && (
             <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(0,0,0,0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 10000 }}>
-              <div style={{ background: '#1e293b', padding: '24px', borderRadius: '12px', width: '440px', maxWidth: '90%', border: '1px solid rgba(255,255,255,0.1)', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.5)' }}>
+              <div style={{ background: '#1e293b', padding: '24px', borderRadius: '12px', width: '520px', maxWidth: '92%', maxHeight: '88vh', overflowY: 'auto', border: '1px solid rgba(255,255,255,0.1)', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.5)' }}>
                 <h3 style={{ margin: '0 0 16px 0', fontSize: '16px', color: '#fff' }}>
-                  {editingDeptMgr ? 'Edit Section Manager' : 'Add Section Manager'}
+                  {editingDeptMgr ? 'Edit Section & Results Config' : 'Add Section & Results Config'}
                 </h3>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                   <div>
@@ -2146,40 +2260,42 @@ export function Settings({ onResetSuccess, onTabChange }: SettingsProps) {
                     <input
                       type="text"
                       className="form-control"
-                      placeholder="e.g. Primary, Basic, JSS, SSS, Nursery"
+                      placeholder="e.g. Nursery, Beginners, Reading Readiness, JSS, SSS"
                       value={deptClassPrefixes}
                       onChange={(e) => setDeptClassPrefixes(e.target.value)}
                       style={{ width: '100%', padding: '8px 12px', background: 'rgba(0,0,0,0.2)', border: '1px solid rgba(255,255,255,0.2)', borderRadius: '6px', color: '#fff' }}
                     />
                     <div style={{ fontSize: '10px', color: 'var(--text-dim)', marginTop: '2px' }}>
-                      Classes matching these prefixes will display this manager's signature.
+                      Classes matching these prefixes inherit this section&apos;s manager signature and result rules.
                     </div>
                   </div>
-                  <div>
-                    <label style={{ fontSize: '12px', color: 'var(--text-dim)', display: 'block', marginBottom: '4px' }}>Manager Title *</label>
-                    <select
-                      value={deptManagerTitle}
-                      onChange={(e) => setDeptManagerTitle(e.target.value)}
-                      style={{ width: '100%', padding: '8px 12px', background: '#0f172a', border: '1px solid rgba(255,255,255,0.2)', borderRadius: '6px', color: '#fff' }}
-                    >
-                      <option value="Headmaster">Headmaster</option>
-                      <option value="Headmistress">Headmistress</option>
-                      <option value="Principal">Principal</option>
-                      <option value="Nursery Manager">Nursery Manager</option>
-                      <option value="Director">Director</option>
-                      <option value="Vice Principal">Vice Principal</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label style={{ fontSize: '12px', color: 'var(--text-dim)', display: 'block', marginBottom: '4px' }}>Manager Name</label>
-                    <input
-                      type="text"
-                      className="form-control"
-                      placeholder="e.g. Dr. A. B. Cole"
-                      value={deptManagerName}
-                      onChange={(e) => setDeptManagerName(e.target.value)}
-                      style={{ width: '100%', padding: '8px 12px', background: 'rgba(0,0,0,0.2)', border: '1px solid rgba(255,255,255,0.2)', borderRadius: '6px', color: '#fff' }}
-                    />
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                    <div>
+                      <label style={{ fontSize: '12px', color: 'var(--text-dim)', display: 'block', marginBottom: '4px' }}>Manager Title *</label>
+                      <select
+                        value={deptManagerTitle}
+                        onChange={(e) => setDeptManagerTitle(e.target.value)}
+                        style={{ width: '100%', padding: '8px 12px', background: '#0f172a', border: '1px solid rgba(255,255,255,0.2)', borderRadius: '6px', color: '#fff' }}
+                      >
+                        <option value="Headmaster">Headmaster</option>
+                        <option value="Headmistress">Headmistress</option>
+                        <option value="Principal">Principal</option>
+                        <option value="Nursery Manager">Nursery Manager</option>
+                        <option value="Director">Director</option>
+                        <option value="Vice Principal">Vice Principal</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '12px', color: 'var(--text-dim)', display: 'block', marginBottom: '4px' }}>Manager Name</label>
+                      <input
+                        type="text"
+                        className="form-control"
+                        placeholder="e.g. Dr. A. B. Cole"
+                        value={deptManagerName}
+                        onChange={(e) => setDeptManagerName(e.target.value)}
+                        style={{ width: '100%', padding: '8px 12px', background: 'rgba(0,0,0,0.2)', border: '1px solid rgba(255,255,255,0.2)', borderRadius: '6px', color: '#fff' }}
+                      />
+                    </div>
                   </div>
                   <div>
                     <label style={{ fontSize: '12px', color: 'var(--text-dim)', display: 'block', marginBottom: '4px' }}>Signature Image (.png)</label>
@@ -2200,6 +2316,160 @@ export function Settings({ onResetSuccess, onTabChange }: SettingsProps) {
                       <div style={{ marginTop: '6px', display: 'flex', alignItems: 'center', gap: '8px' }}>
                         <img src={deptSignBase64} alt="Signature Preview" style={{ height: '30px' }} />
                         <button type="button" onClick={() => setDeptSignBase64(undefined)} style={{ background: 'none', border: 'none', color: '#ff6b6b', fontSize: '10px', cursor: 'pointer' }}>✕ Clear</button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Section Assessment & Results Configurator */}
+                  <div style={{ marginTop: '6px', padding: '12px', borderRadius: '8px', background: 'rgba(15, 23, 42, 0.7)', border: '1px solid rgba(0, 229, 255, 0.2)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                      <span style={{ fontSize: '12px', fontWeight: 700, color: '#00e5ff' }}>📊 Section Results Structure</span>
+                      <select
+                        value={deptResultMode}
+                        onChange={(e) => setDeptResultMode(e.target.value as 'inherit' | 'custom')}
+                        style={{ padding: '4px 8px', fontSize: '11px', background: '#0f172a', border: '1px solid rgba(255,255,255,0.2)', borderRadius: '4px', color: '#fff' }}
+                      >
+                        <option value="inherit">Inherit School Default</option>
+                        <option value="custom">Custom Section Breakdown</option>
+                      </select>
+                    </div>
+
+                    {deptResultMode === 'custom' && (
+                      <>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '10px' }}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeptComponents([{ key: 'Exam', label: 'Exam', max: 100 }]);
+                              setDeptIncludeAttendance('exclude');
+                              setDeptAttendanceWeight('0');
+                            }}
+                            style={{ padding: '4px 8px', fontSize: '10px', fontWeight: 700, borderRadius: '4px', background: 'rgba(16,185,129,0.2)', color: '#34d399', border: '1px solid rgba(16,185,129,0.35)', cursor: 'pointer' }}
+                          >
+                            Preset: Exam Only (100% Nursery)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeptComponents([
+                                { key: 'CA1', label: 'C.A. 1', max: 10 },
+                                { key: 'CA2', label: 'C.A. 2', max: 10 },
+                                { key: 'Exam', label: 'Exam', max: 80 },
+                              ]);
+                            }}
+                            style={{ padding: '4px 8px', fontSize: '10px', fontWeight: 700, borderRadius: '4px', background: 'rgba(0,229,255,0.12)', color: '#00e5ff', border: '1px solid rgba(0,229,255,0.25)', cursor: 'pointer' }}
+                          >
+                            Preset: 10 / 10 / 80
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeptComponents([
+                                { key: 'CA1', label: 'CA 1', max: 20 },
+                                { key: 'CA2', label: 'CA 2', max: 20 },
+                                { key: 'Exam', label: 'Exam', max: 60 },
+                              ]);
+                            }}
+                            style={{ padding: '4px 8px', fontSize: '10px', fontWeight: 700, borderRadius: '4px', background: 'rgba(0,229,255,0.12)', color: '#00e5ff', border: '1px solid rgba(0,229,255,0.25)', cursor: 'pointer' }}
+                          >
+                            Preset: 20 / 20 / 60
+                          </button>
+                        </div>
+
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '8px' }}>
+                          {deptComponents.map((comp, idx) => (
+                            <div key={idx} style={{ display: 'grid', gridTemplateColumns: '1fr 1.2fr 70px 28px', gap: '6px', alignItems: 'center' }}>
+                              <input
+                                type="text"
+                                placeholder="Key"
+                                value={comp.key}
+                                onChange={(e) => setDeptComponents(prev => prev.map((c, i) => i === idx ? { ...c, key: e.target.value } : c))}
+                                style={{ padding: '5px 8px', fontSize: '11px', background: 'rgba(0,0,0,0.3)', border: '1px solid rgba(255,255,255,0.15)', borderRadius: '4px', color: '#fff' }}
+                              />
+                              <input
+                                type="text"
+                                placeholder="Label"
+                                value={comp.label}
+                                onChange={(e) => setDeptComponents(prev => prev.map((c, i) => i === idx ? { ...c, label: e.target.value } : c))}
+                                style={{ padding: '5px 8px', fontSize: '11px', background: 'rgba(0,0,0,0.3)', border: '1px solid rgba(255,255,255,0.15)', borderRadius: '4px', color: '#fff' }}
+                              />
+                              <input
+                                type="number"
+                                min={1}
+                                placeholder="Max"
+                                value={comp.max}
+                                onChange={(e) => setDeptComponents(prev => prev.map((c, i) => i === idx ? { ...c, max: Math.max(0, Number(e.target.value) || 0) } : c))}
+                                style={{ padding: '5px 6px', fontSize: '11px', textAlign: 'center', background: 'rgba(0,0,0,0.3)', border: '1px solid rgba(255,255,255,0.15)', borderRadius: '4px', color: '#fff' }}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setDeptComponents(prev => prev.length > 1 ? prev.filter((_, i) => i !== idx) : prev)}
+                                style={{ padding: '4px', fontSize: '11px', background: 'rgba(255,107,107,0.15)', color: '#ff6b6b', border: 'none', borderRadius: '4px', cursor: 'pointer' }}
+                                title="Remove component"
+                              >
+                                ✕
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                          <button
+                            type="button"
+                            onClick={() => setDeptComponents(prev => [...prev, { key: `Comp${prev.length + 1}`, label: `Component ${prev.length + 1}`, max: 10 }])}
+                            style={{ padding: '4px 8px', fontSize: '10px', background: 'rgba(255,255,255,0.08)', border: '1px dashed rgba(255,255,255,0.2)', borderRadius: '4px', color: '#cbd5e1', cursor: 'pointer' }}
+                          >
+                            + Add Component
+                          </button>
+                          <span style={{ fontSize: '11px', fontWeight: 700, color: '#94a3b8' }}>
+                            Components Total: {deptComponents.reduce((s, c) => s + (Number(c.max) || 0), 0)} marks
+                          </span>
+                        </div>
+                      </>
+                    )}
+
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginTop: '6px' }}>
+                      <div>
+                        <label style={{ fontSize: '10px', color: 'var(--text-dim)', display: 'block', marginBottom: '3px' }}>Class Position Ranking</label>
+                        <select
+                          value={deptShowPosition}
+                          onChange={(e) => setDeptShowPosition(e.target.value as 'inherit' | 'show' | 'hide')}
+                          style={{ width: '100%', padding: '5px 8px', fontSize: '11px', background: '#0f172a', border: '1px solid rgba(255,255,255,0.15)', borderRadius: '4px', color: '#fff' }}
+                        >
+                          <option value="inherit">Inherit School Default</option>
+                          <option value="show">Show Position</option>
+                          <option value="hide">Hide Position (Nursery)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label style={{ fontSize: '10px', color: 'var(--text-dim)', display: 'block', marginBottom: '3px' }}>Attendance in Grades</label>
+                        <select
+                          value={deptIncludeAttendance}
+                          onChange={(e) => {
+                            const val = e.target.value as 'inherit' | 'include' | 'exclude';
+                            setDeptIncludeAttendance(val);
+                            if (val === 'exclude') setDeptAttendanceWeight('0');
+                          }}
+                          style={{ width: '100%', padding: '5px 8px', fontSize: '11px', background: '#0f172a', border: '1px solid rgba(255,255,255,0.15)', borderRadius: '4px', color: '#fff' }}
+                        >
+                          <option value="inherit">{deptResultMode === 'custom' ? 'Disabled for Custom Section' : 'Inherit School Default'}</option>
+                          <option value="exclude">Exclude from Subject Score</option>
+                          <option value="include">Include Attendance Marks</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    {deptIncludeAttendance === 'include' && (
+                      <div style={{ marginTop: '8px' }}>
+                        <label style={{ fontSize: '10px', color: 'var(--text-dim)', display: 'block', marginBottom: '3px' }}>Attendance Weight Override (Marks)</label>
+                        <input
+                          type="number"
+                          min={0}
+                          placeholder="e.g. 5 or 10"
+                          value={deptAttendanceWeight}
+                          onChange={(e) => setDeptAttendanceWeight(e.target.value)}
+                          style={{ width: '120px', padding: '5px 8px', fontSize: '11px', background: 'rgba(0,0,0,0.3)', border: '1px solid rgba(255,255,255,0.15)', borderRadius: '4px', color: '#fff' }}
+                        />
                       </div>
                     )}
                   </div>

@@ -39,7 +39,7 @@ interface SyncDao {
     suspend fun deleteEvents(eventIds: List<String>)
 }
 
-@Database(entities = [SyncEvent::class, Student::class, StudentScore::class, DailyAttendance::class], version = 10, exportSchema = false)
+@Database(entities = [SyncEvent::class, Student::class, StudentScore::class, DailyAttendance::class, SubjectAttendance::class], version = 11, exportSchema = false)
 abstract class SyncDatabase : RoomDatabase() {
     abstract fun syncDao(): SyncDao
     abstract fun studentDao(): StudentDao
@@ -111,6 +111,12 @@ abstract class SyncDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_10_11 = object : androidx.room.migration.Migration(10, 11) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS `subject_attendance` (`student_id` TEXT NOT NULL, `subject_name` TEXT NOT NULL, `class_name` TEXT NOT NULL, `date` TEXT NOT NULL, `status` TEXT NOT NULL, `is_synced` INTEGER NOT NULL, PRIMARY KEY(`student_id`, `subject_name`, `date`))")
+            }
+        }
+
         fun getDatabase(context: Context): SyncDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -118,7 +124,7 @@ abstract class SyncDatabase : RoomDatabase() {
                     SyncDatabase::class.java,
                     "nexus_sync_database"
                 )
-                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
+                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
                 .fallbackToDestructiveMigration()
                 .build()
                 INSTANCE = instance

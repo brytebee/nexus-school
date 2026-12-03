@@ -11,6 +11,12 @@ function generateCbtToken(length = 8) {
     return token;
 }
 
+function normalizeCbtMarks(raw, fallback = 1) {
+    const parsed = typeof raw === 'number' ? raw : parseFloat(String(raw ?? '').trim());
+    if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+    return Math.round(Math.min(100, parsed) * 10000) / 10000;
+}
+
 function parseTargetClasses(rawClassName, rawTargetClasses) {
     const list = new Set();
     const parse = (val) => {
@@ -147,7 +153,7 @@ module.exports = function registerCBTHandlers(database) {
                             q.option_c,
                             q.option_d,
                             q.correct_option,
-                            q.marks,
+                            normalizeCbtMarks(q.marks, 1),
                             q.difficulty,
                             q.hash
                         );
@@ -171,7 +177,7 @@ module.exports = function registerCBTHandlers(database) {
             INSERT INTO cbt_questions (bank_id, question_text, option_a, option_b, option_c, option_d, correct_option, marks) 
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         `);
-        const info = stmt.run(bank_id, question_text, option_a, option_b, option_c, option_d, correct_option, marks || 1);
+        const info = stmt.run(bank_id, question_text, option_a, option_b, option_c, option_d, correct_option, normalizeCbtMarks(marks, 1));
         return { success: true, id: info.lastInsertRowid };
     });
 
@@ -196,13 +202,21 @@ module.exports = function registerCBTHandlers(database) {
                     q.option_c || '—',
                     q.option_d || '—',
                     correctOpt,
-                    q.marks || 1
+                    normalizeCbtMarks(q.marks, 1)
                 );
                 imported++;
             }
         });
         tx(questions);
         return { success: true, count: imported, skipped };
+    });
+
+    ipcMain.handle("cbt:bulk-set-bank-marks", (event, { bank_id, marks }) => {
+        const normalized = normalizeCbtMarks(marks, 1);
+        const info = database.getDb().prepare(
+            "UPDATE cbt_questions SET marks = ? WHERE bank_id = ?"
+        ).run(normalized, bank_id);
+        return { success: true, updated: info.changes, marks: normalized };
     });
 
     // --------------------------------------------------------
@@ -507,7 +521,9 @@ module.exports = function registerCBTHandlers(database) {
     });
 
     ipcMain.handle("cbt:get-tokens", (event, exam_id) => {
-        return database.getDb().prepare(`
+        const db = database.getDb();
+        const exam = db.prepare("SELECT bank_id, question_count FROM cbt_exams WHERE id = ?").get(exam_id);
+        const rows = db.prepare(`
             SELECT t.*, 
                    COALESCE(s.name, e.name) as candidate_name,
                    COALESCE(s.class_name, e.target_class) as class_name,
@@ -527,6 +543,37 @@ module.exports = function registerCBTHandlers(database) {
             WHERE t.exam_id = ?
             ORDER BY CASE WHEN b.id IS NULL THEN 1 ELSE 0 END, b.id ASC, t.seat_number ASC, COALESCE(s.name, e.name) ASC
         `).all(exam_id);
+
+        let defaultMax = Number(exam?.question_count) || 0;
+        if (exam?.bank_id) {
+            try {
+                const avgRow = db.prepare("SELECT AVG(COALESCE(marks, 1)) AS avg_m FROM cbt_questions WHERE bank_id = ?").get(exam.bank_id);
+                if (avgRow && avgRow.avg_m > 0) {
+                    defaultMax = Math.round((Number(exam.question_count) || 0) * Number(avgRow.avg_m) * 100) / 100;
+                }
+            } catch (_) {}
+        }
+
+        const qMarksStmt = db.prepare("SELECT id, marks FROM cbt_questions WHERE id = ?");
+        return rows.map((r) => {
+            let maxScore = defaultMax;
+            if (r.question_ids_json) {
+                try {
+                    const qIds = JSON.parse(r.question_ids_json);
+                    if (Array.isArray(qIds) && qIds.length > 0) {
+                        const sum = qIds.reduce((acc, qid) => {
+                            const qr = qMarksStmt.get(Number(qid));
+                            return acc + normalizeCbtMarks(qr?.marks, 1);
+                        }, 0);
+                        maxScore = Math.round(sum * 100) / 100;
+                    }
+                } catch (_) {}
+            }
+            const percentage = (r.score !== null && r.score !== undefined && maxScore > 0)
+                ? Math.round((Number(r.score) / maxScore) * 100)
+                : null;
+            return { ...r, max_score: maxScore, percentage };
+        });
     });
 
     // --------------------------------------------------------
@@ -796,7 +843,8 @@ module.exports = function registerCBTHandlers(database) {
             UPDATE cbt_questions 
             SET question_text = ?, option_a = ?, option_b = ?, option_c = ?, option_d = ?, correct_option = ?, marks = ?
             WHERE id = ?
-        `).run(question_text, option_a, option_b, option_c, option_d, correct_option, marks, id);
+        `).run(question_text, option_a, option_b, option_c, option_d, correct_option, normalizeCbtMarks(marks, 1), id);
+        return { success: true };
     });
 
     ipcMain.handle("cbt:dispatch-pulse-notifications", async (event, { exam_id, notify_parents, notify_teachers }) => {

@@ -61,7 +61,21 @@ data class SchoolConfig(
 data class ScoreComponent(
     val key: String,
     val label: String,
-    val max: Int
+    val max: Int,
+    val auto: Boolean? = null
+)
+
+@Serializable
+data class SectionScoreConfig(
+    val section_name: String = "",
+    val class_prefixes: List<String> = emptyList(),
+    val components: List<ScoreComponent> = emptyList()
+)
+
+@Serializable
+data class SectionScoreComponentsPayload(
+    val defaultComponents: List<ScoreComponent> = emptyList(),
+    val sections: List<SectionScoreConfig> = emptyList()
 )
 
 @Serializable
@@ -75,6 +89,7 @@ data class HandshakeResponse(
     val server_timestamp: String,
     val students: List<com.nexus.school.data.Student> = emptyList(),
     val score_components: List<ScoreComponent> = emptyList(),
+    val section_score_components: SectionScoreComponentsPayload? = null,
     val all_subjects: List<String> = emptyList(),
     val class_subjects: Map<String, List<String>> = emptyMap(),
     val form_class: String? = null,

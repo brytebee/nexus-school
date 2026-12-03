@@ -186,6 +186,10 @@ class IdentityManager(context: Context) {
         prefs.edit().putString("score_components_json", json).apply()
     }
 
+    fun saveSectionScoreComponentsJson(json: String) {
+        prefs.edit().putString("section_score_components_json", json).apply()
+    }
+
     fun saveMasterSubjectList(subjects: List<String>) {
         prefs.edit().putString("master_subject_list", subjects.joinToString("|")).apply()
     }
@@ -269,6 +273,46 @@ class IdentityManager(context: Context) {
 
     fun getScoreComponentsJson(): String {
         return prefs.getString("score_components_json", "") ?: ""
+    }
+
+    fun getSectionScoreComponentsJson(): String {
+        return prefs.getString("section_score_components_json", "") ?: ""
+    }
+
+    /**
+     * Resolves section-specific score components for a class using longest matching prefix.
+     * Returns JSON array string when configured, or empty string to inherit global score_components.
+     */
+    fun resolveSectionScoreComponentsJson(className: String): String {
+        val raw = getSectionScoreComponentsJson()
+        if (raw.isBlank()) return ""
+        return try {
+            val root = org.json.JSONObject(raw)
+            val normClass = className.replace(Regex("\\s+"), "").uppercase()
+            val sections = root.optJSONArray("sections")
+            var bestLen = -1
+            var bestComps: org.json.JSONArray? = null
+            if (sections != null && normClass.isNotBlank()) {
+                for (i in 0 until sections.length()) {
+                    val sec = sections.optJSONObject(i) ?: continue
+                    val prefixes = sec.optJSONArray("class_prefixes") ?: continue
+                    for (p in 0 until prefixes.length()) {
+                        val normPrefix = prefixes.optString(p, "").replace(Regex("\\s+"), "").uppercase()
+                        if (normPrefix.isNotBlank() && normClass.startsWith(normPrefix) && normPrefix.length > bestLen) {
+                            val comps = sec.optJSONArray("components")
+                            if (comps != null && comps.length() > 0) {
+                                bestLen = normPrefix.length
+                                bestComps = comps
+                            }
+                        }
+                    }
+                }
+            }
+            val target = bestComps ?: root.optJSONArray("defaultComponents")
+            target?.toString() ?: ""
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     /**
@@ -432,16 +476,29 @@ class IdentityManager(context: Context) {
         return prefs.getString("teacher_attendance_scope", "form_class_only") ?: "form_class_only"
     }
 
+    fun isStaffRole(): Boolean {
+        val role = (getRole() ?: "").trim().lowercase()
+        val tid = (getTeacherId() ?: "").trim()
+        if (tid == "STANDALONE_ADMIN") return false
+        return role !in setOf("admin", "superadmin", "super_admin", "it_admin", "principal", "bursar", "result_clerk")
+    }
+
     fun canTakeAttendanceFor(className: String): Boolean {
-        val role = getRole()
-        if (role.equals("Admin", ignoreCase = true) || role.equals("Superadmin", ignoreCase = true) || role.equals("Principal", ignoreCase = true)) {
-            return true
+        // Admin/Principal/Management roles monitor only; only teaching staff record roll call
+        if (!isStaffRole()) {
+            return false
         }
         val scope = getAttendanceScope()
         if (scope == "any_taught_class") {
             return true
         }
         return isFormTeacherOf(className)
+    }
+
+    fun canTakeSubjectAttendance(subject: String?): Boolean {
+        if (!isStaffRole() || subject.isNullOrBlank()) return false
+        val assigned = getTeacherAssignedSubjects()
+        return assigned.isEmpty() || assigned.any { it.equals(subject.trim(), ignoreCase = true) }
     }
 
     data class ArmCurriculumConfig(

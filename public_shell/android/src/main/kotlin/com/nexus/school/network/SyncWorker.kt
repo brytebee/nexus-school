@@ -145,6 +145,11 @@ class SyncWorker(private val context: Context) {
                         Log.d("SyncWorker", "Score components refreshed: ${scoreArr.length()} components")
                     }
 
+                    val secScoreObj = jsonObject.optJSONObject("section_score_components")
+                    if (secScoreObj != null) {
+                        identityManager.saveSectionScoreComponentsJson(secScoreObj.toString())
+                    }
+
                     // ── Refresh class curriculum types (Standard vs ACE/ILS per Arm) ──
                     val classCurriculumObj = jsonObject.optJSONObject("class_curriculum_types")
                     if (classCurriculumObj != null) {

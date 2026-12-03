@@ -1004,32 +1004,46 @@ export function Students() {
         setStudentClassType('STANDARD_NIGERIAN');
       }
 
-      const termCfg = await (window.electronAPI as any)?.getTermConfig?.();
-      if (termCfg?.grading_scale) {
+      let resolvedComps: { key: string; label: string; max: number }[] | null = null;
+      if (detailStudent?.class_name && api?.resolveGradingForClass) {
         try {
-          const raw = typeof termCfg.grading_scale === 'string' ? JSON.parse(termCfg.grading_scale) : termCfg.grading_scale;
-          if (raw?.components && Array.isArray(raw.components) && raw.components.length > 0) {
-            setGradingComponents(raw.components);
-          } else {
+          const secRes = await api.resolveGradingForClass(detailStudent.class_name);
+          if (secRes?.ok && Array.isArray(secRes.components) && secRes.components.length > 0) {
+            resolvedComps = secRes.components;
+          }
+        } catch (_) {}
+      }
+
+      if (resolvedComps) {
+        setGradingComponents(resolvedComps);
+      } else {
+        const termCfg = await (window.electronAPI as any)?.getTermConfig?.();
+        if (termCfg?.grading_scale) {
+          try {
+            const raw = typeof termCfg.grading_scale === 'string' ? JSON.parse(termCfg.grading_scale) : termCfg.grading_scale;
+            if (raw?.components && Array.isArray(raw.components) && raw.components.length > 0) {
+              setGradingComponents(raw.components);
+            } else {
+              setGradingComponents([
+                { key: "CA1", label: "C.A. 1", max: 10 },
+                { key: "CA2", label: "C.A. 2", max: 10 },
+                { key: "Exam", label: "Exam", max: 80 }
+              ]);
+            }
+          } catch (e) {
             setGradingComponents([
               { key: "CA1", label: "C.A. 1", max: 10 },
               { key: "CA2", label: "C.A. 2", max: 10 },
               { key: "Exam", label: "Exam", max: 80 }
             ]);
           }
-        } catch (e) {
+        } else {
           setGradingComponents([
             { key: "CA1", label: "C.A. 1", max: 10 },
             { key: "CA2", label: "C.A. 2", max: 10 },
             { key: "Exam", label: "Exam", max: 80 }
           ]);
         }
-      } else {
-        setGradingComponents([
-          { key: "CA1", label: "C.A. 1", max: 10 },
-          { key: "CA2", label: "C.A. 2", max: 10 },
-          { key: "Exam", label: "Exam", max: 80 }
-        ]);
       }
 
       const res = await (window.electronAPI as any)?.students?.getGrades({ student_id: studentId });
@@ -3036,7 +3050,7 @@ export function Students() {
                                               ...(prev[subj] || {}),
                                               [packNum]: {
                                                 score: isNaN(num) ? 0 : num,
-                                                passed: !isNaN(num) && num >= 85
+                                                passed: !isNaN(num) && num >= 80
                                               }
                                             }
                                           }));
@@ -3279,10 +3293,13 @@ export function Students() {
                                   value={g.score ?? 0}
                                   min={0}
                                   onChange={e => {
+                                    const totalMaxCap = gradingComponents.length > 0
+                                      ? gradingComponents.reduce((s, c) => s + (c.max || 0), 0)
+                                      : 100;
                                     let newVal = parseFloat(e.target.value);
                                     if (isNaN(newVal)) newVal = 0;
                                     if (newVal < 0) newVal = 0;
-                                    if (newVal > 100) newVal = 100;
+                                    if (newVal > totalMaxCap) newVal = totalMaxCap;
                                     setGradesData(prev => prev.map((gx, gxi) =>
                                       gxi !== gi ? gx : { ...gx, score: newVal }
                                     ));

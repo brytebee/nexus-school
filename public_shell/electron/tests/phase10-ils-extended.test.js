@@ -401,7 +401,7 @@ function autoFillRemark(student, { isILS = false, isEndTerm = false } = {}) {
     if (!hasGrades) {
       remark = 'No academic records for this term.';
     } else if (isILS) {
-      if (avg >= 85)      remark = 'An excellent PAC performance. Keep excelling!';
+      if (avg >= 80)      remark = 'An excellent PAC performance. Keep excelling!';
       else if (avg >= 70) remark = 'A commendable PAC record. Keep pushing higher.';
       else                remark = 'More diligence is required in PAC completion. Work harder.';
     } else {
@@ -415,7 +415,7 @@ function autoFillRemark(student, { isILS = false, isEndTerm = false } = {}) {
     if (!hasGrades) {
       princ = 'No academic records.';
     } else if (isILS) {
-      if (avg >= 85)       princ = 'Outstanding dedication to the ILS curriculum. Well done!';
+      if (avg >= 80)       princ = 'Outstanding dedication to the ILS curriculum. Well done!';
       else if (avg >= 70)  princ = 'A satisfactory ILS term. Continue to strive for mastery.';
       else if (isEndTerm)  princ = 'Greater commitment to the PAC programme is required next session.';
       else                 princ = 'Consistent effort in PAC studies will yield better results.';
@@ -435,12 +435,12 @@ function autoFillRemark(student, { isILS = false, isEndTerm = false } = {}) {
 describe('F. Auto-fill remarks — ILS branch', () => {
   const baseILS = { remark: '', principal_remark: '', il_subjects: [{}] };
 
-  it('F1. ILS avg >= 85 → excellent teacher remark', () => {
-    const r = autoFillRemark({ ...baseILS, average: '90' }, { isILS: true });
+  it('F1. ILS avg >= 80 → excellent teacher remark', () => {
+    const r = autoFillRemark({ ...baseILS, average: '80' }, { isILS: true });
     expect(r.remark).toContain('excellent PAC performance');
   });
 
-  it('F2. ILS avg 70-84 → commendable teacher remark', () => {
+  it('F2. ILS avg 70-79 → commendable teacher remark', () => {
     const r = autoFillRemark({ ...baseILS, average: '75' }, { isILS: true });
     expect(r.remark).toContain('commendable PAC record');
   });
@@ -450,12 +450,12 @@ describe('F. Auto-fill remarks — ILS branch', () => {
     expect(r.remark).toContain('diligence');
   });
 
-  it('F4. ILS avg >= 85 → outstanding manager remark', () => {
-    const r = autoFillRemark({ ...baseILS, average: '92' }, { isILS: true });
+  it('F4. ILS avg >= 80 → outstanding manager remark', () => {
+    const r = autoFillRemark({ ...baseILS, average: '80' }, { isILS: true });
     expect(r.principal_remark).toContain('Outstanding dedication');
   });
 
-  it('F5. ILS avg 70-84 → satisfactory manager remark', () => {
+  it('F5. ILS avg 70-79 → satisfactory manager remark', () => {
     const r = autoFillRemark({ ...baseILS, average: '73' }, { isILS: true });
     expect(r.principal_remark).toContain('satisfactory ILS term');
   });
