@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+const path = require('path');
 const { database } = require('@nexus/engine');
 const { findCandidateDbPaths, inspectClassDeps, deleteDuplicateClassFromDb } = require('../scripts/delete-duplicate-class');
 const { pushStaffRosterToWebsite, pullOnlineAdmissions } = require('../sync-worker');
@@ -84,16 +85,16 @@ describe('Single-Class Delete & Duplicate Guard Cleanup', () => {
 
   it('prioritizes platform userData directories matching Electron main.js app.setName', () => {
     const macPaths = findCandidateDbPaths('darwin', {}, '/Users/tester');
-    expect(macPaths[0]).toBe('/Users/tester/Library/Application Support/NexusSchoolOS/nexus_os.db');
-    expect(macPaths[1]).toBe('/Users/tester/Library/Application Support/nexus-school-os/nexus_os.db');
+    expect(macPaths[0]).toBe(path.join('/Users/tester', 'Library', 'Application Support', 'NexusSchoolOS', 'nexus_os.db'));
+    expect(macPaths[1]).toBe(path.join('/Users/tester', 'Library', 'Application Support', 'nexus-school-os', 'nexus_os.db'));
 
     const winPaths = findCandidateDbPaths('win32', { APPDATA: '/win/AppData/Roaming' }, '/win');
-    expect(winPaths[0]).toBe('/win/AppData/Roaming/NexusSchoolOS/nexus_os.db');
-    expect(winPaths[1]).toBe('/win/AppData/Roaming/nexus-school-os/nexus_os.db');
+    expect(winPaths[0]).toBe(path.join('/win/AppData/Roaming', 'NexusSchoolOS', 'nexus_os.db'));
+    expect(winPaths[1]).toBe(path.join('/win/AppData/Roaming', 'nexus-school-os', 'nexus_os.db'));
 
     const linuxPaths = findCandidateDbPaths('linux', { XDG_CONFIG_HOME: '/home/tester/.config' }, '/home/tester');
-    expect(linuxPaths[0]).toBe('/home/tester/.config/nexus-school-os/nexus_os.db');
-    expect(linuxPaths[1]).toBe('/home/tester/.config/NexusSchoolOS/nexus_os.db');
+    expect(linuxPaths[0]).toBe(path.join('/home/tester/.config', 'nexus-school-os', 'nexus_os.db'));
+    expect(linuxPaths[1]).toBe(path.join('/home/tester/.config', 'NexusSchoolOS', 'nexus_os.db'));
   });
 });
 
