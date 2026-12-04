@@ -1006,6 +1006,50 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
         'x-sync-token': syncToken,
     };
 
+    const fetchSyncJson = async (url, label, headers = syncHeaders, timeoutMs = 12000) => {
+        const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        const rawText = await res.text();
+        let parsed = null;
+        if (rawText && (contentType.includes('application/json') || rawText.trim().startsWith('{'))) {
+            try {
+                parsed = JSON.parse(rawText);
+            } catch (_) {}
+        }
+        if (!res.ok || !parsed) {
+            const detail = parsed?.message || parsed?.error || `HTTP ${res.status}${contentType.includes('text/html') ? ' (unexpected HTML response)' : ''}`;
+            throw new Error(`${label} failed: ${detail}`);
+        }
+        return parsed;
+    };
+
+    // Fetch core cloud datasets BEFORE purging local SQLite so a 404/401/402/SSO
+    // endpoint failure never wipes local data or silently reports 0/0/0 seeded.
+    let classData, staffData, stuData;
+    try {
+        [classData, staffData, stuData] = await Promise.all([
+            fetchSyncJson(
+                `${websiteUrl}/api/sync/classes?school_cloud_id=${encodeURIComponent(cloudId)}&slug=${encodeURIComponent(portalSlug)}`,
+                'Classes sync'
+            ),
+            fetchSyncJson(
+                `${websiteUrl}/api/sync/staff/pull?schoolCloudId=${encodeURIComponent(cloudId)}&slug=${encodeURIComponent(portalSlug)}`,
+                'Staff sync'
+            ),
+            fetchSyncJson(
+                `${websiteUrl}/api/sync/students?school_cloud_id=${encodeURIComponent(cloudId)}&slug=${encodeURIComponent(portalSlug)}`,
+                'Students sync'
+            ),
+        ]);
+    } catch (preflightErr) {
+        console.error('[CloudConnect] ❌ Cloud data fetch failed before hydration:', preflightErr.message);
+        return {
+            ok: false,
+            reason: 'cloud_sync_failed',
+            message: `Could not pull school data from ${websiteUrl}: ${preflightErr.message}`,
+        };
+    }
+
     // ── 1b. Purge local placeholder data before cloud hydration ──────────────
     // Factory-default classes/students/fees must be cleared so the cloud-specific
     // hierarchy and roster land on a clean slate without contamination.
@@ -1033,11 +1077,6 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
 
     // ── 2 & 3. Classes ────────────────────────────────────────────────────────
     try {
-        const classRes = await fetch(
-            `${websiteUrl}/api/sync/classes?school_cloud_id=${encodeURIComponent(cloudId)}&slug=${encodeURIComponent(portalSlug)}`,
-            { headers: syncHeaders, signal: AbortSignal.timeout(12000) }
-        );
-        const classData = await classRes.json();
         const hierarchy = classData.importedClasses?.hierarchy || [];
 
         const insertClassConfig = db.prepare(
@@ -1062,17 +1101,12 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
         }
         console.log(`[CloudConnect] ✅ Seeded ${seededClasses} classes with authoritative hierarchy.`);
     } catch (err) {
-        console.warn('[CloudConnect] ⚠️ Classes fetch failed:', err.message);
+        console.warn('[CloudConnect] ⚠️ Classes seed failed:', err.message);
     }
 
     // ── 4 & 5. Teachers + allocations ─────────────────────────────────────────
     try {
-        const staffRes = await fetch(
-            `${websiteUrl}/api/sync/staff/pull?schoolCloudId=${encodeURIComponent(cloudId)}&slug=${encodeURIComponent(portalSlug)}`,
-            { headers: syncHeaders, signal: AbortSignal.timeout(12000) }
-        );
-        const staffData = await staffRes.json();
-        const cloudTeachers   = staffData.teachers   || [];
+        const cloudTeachers    = staffData.teachers    || [];
         const cloudAllocations = staffData.allocations || [];
         cloudAdmins = staffData.admins || [];
 
@@ -1114,7 +1148,7 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
         }
         console.log(`[CloudConnect] ✅ Seeded ${seededTeachers} teachers, ${cloudAllocations.length} allocations.`);
     } catch (err) {
-        console.warn('[CloudConnect] ⚠️ Staff fetch failed:', err.message);
+        console.warn('[CloudConnect] ⚠️ Staff seed failed:', err.message);
     }
 
     // ── 6. Students ───────────────────────────────────────────────────────────
@@ -1132,11 +1166,6 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
             try { db.exec(col); } catch (_) {}
         }
 
-        const stuRes = await fetch(
-            `${websiteUrl}/api/sync/students?school_cloud_id=${encodeURIComponent(cloudId)}&slug=${encodeURIComponent(portalSlug)}`,
-            { headers: syncHeaders, signal: AbortSignal.timeout(12000) }
-        );
-        const stuData = await stuRes.json();
         const cloudStudents = stuData.students || [];
 
         const upsertStudent = db.prepare(`
@@ -1162,7 +1191,7 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
         }
         console.log(`[CloudConnect] ✅ Seeded ${seededStudents} students.`);
     } catch (err) {
-        console.warn('[CloudConnect] ⚠️ Students fetch failed:', err.message);
+        console.warn('[CloudConnect] ⚠️ Students seed failed:', err.message);
     }
 
     // ── 6b-pre. Early Binding: resolve academic session BEFORE auto-billing ──
