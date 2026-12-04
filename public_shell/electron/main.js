@@ -778,12 +778,75 @@ ipcMain.handle("app-settings:set", (event, { key, value }) => {
  *
  * Payload: { slug: string; email: string; hardware_id?: string }
  */
-ipcMain.handle("sync:cloud-bootstrap", async (_event, { slug, email, hardwareId }) => {
-    const isDev = !app.isPackaged || process.env.NODE_ENV !== 'production';
+async function postBootstrapWithFallback({ slug, email, hwId, isDev }) {
     const primaryBase = process.env.NEXUS_API_URL || (isDev ? 'http://localhost:3001' : 'https://api.nexusos.com.ng');
     const candidateBases = isDev
         ? Array.from(new Set([primaryBase, 'http://localhost:3001', 'http://127.0.0.1:3001', 'http://localhost:3000', 'https://api.nexusos.com.ng']))
-        : [primaryBase];
+        : Array.from(new Set([primaryBase, 'https://api.nexusos.com.ng']));
+
+    const HARD_FAIL_REASONS = new Set(['slug_mismatch', 'hardware_mismatch', 'bad_request']);
+    let bootstrapData = null;
+    let successfulBase = primaryBase;
+    let lastFailResponse = null;
+    let lastError = null;
+
+    for (const baseUrl of candidateBases) {
+        try {
+            const res = await fetch(`${baseUrl}/api/sync/bootstrap`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ slug, email, hardware_id: hwId }),
+                signal: AbortSignal.timeout(isDev ? 4000 : 14000),
+            });
+
+            const contentType = (res.headers.get('content-type') || '').toLowerCase();
+            const rawText = await res.text();
+            let data = null;
+            if (rawText && (contentType.includes('application/json') || rawText.trim().startsWith('{'))) {
+                try {
+                    data = JSON.parse(rawText);
+                } catch (_) {}
+            }
+
+            if (!data) {
+                throw new Error(`HTTP ${res.status} (non-JSON response from ${baseUrl})`);
+            }
+
+            if (!res.ok || !data.ok) {
+                if (HARD_FAIL_REASONS.has(data.reason)) {
+                    return { fail: { ok: false, reason: data.reason, message: data.message || `Server returned HTTP ${res.status}` } };
+                }
+                lastFailResponse = { ok: false, reason: data.reason || 'api_error', message: data.message || `Server returned HTTP ${res.status}` };
+                continue;
+            }
+
+            bootstrapData = data;
+            successfulBase = baseUrl;
+            break;
+        } catch (err) {
+            lastError = err;
+        }
+    }
+
+    if (!bootstrapData) {
+        if (lastFailResponse) return { fail: lastFailResponse };
+        const isTimeout = lastError?.name === 'TimeoutError' || lastError?.name === 'AbortError';
+        return {
+            fail: {
+                ok: false,
+                reason: isTimeout ? 'timeout' : 'network_error',
+                message: isTimeout
+                    ? 'Request timed out. Check your internet connection and try again.'
+                    : `Connection failed: ${lastError?.message || 'Server unreachable'}`,
+            },
+        };
+    }
+
+    return { bootstrapData, successfulBase };
+}
+
+ipcMain.handle("sync:cloud-bootstrap", async (_event, { slug, email, hardwareId }) => {
+    const isDev = !app.isPackaged || process.env.NODE_ENV !== 'production';
     const db = ensureDatabaseInitialized();
 
     // Derive hardware_id from existing settings if not supplied
@@ -799,48 +862,9 @@ ipcMain.handle("sync:cloud-bootstrap", async (_event, { slug, email, hardwareId 
         return { ok: false, reason: 'missing_fields', message: 'Slug and email are required.' };
     }
 
-    let bootstrapData;
-    let lastError = null;
-
-    // Dev: "soft" failures (credentials_invalid, server_error) from a local candidate
-    // should fall through to the next candidate (e.g. prod). Only "hard" definitives
-    // like slug_mismatch or hardware_mismatch short-circuit across all candidates.
-    const HARD_FAIL_REASONS = new Set(['slug_mismatch', 'hardware_mismatch', 'bad_request']);
-    let lastFailResponse = null;
-
-    for (const baseUrl of candidateBases) {
-        try {
-            const res = await fetch(`${baseUrl}/api/sync/bootstrap`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ slug, email, hardware_id: hwId }),
-                signal: AbortSignal.timeout(isDev ? 4000 : 12000),
-            });
-
-            const data = await res.json();
-            if (!res.ok || !data.ok) {
-                if (HARD_FAIL_REASONS.has(data.reason)) {
-                    return { ok: false, reason: data.reason, message: data.message || `Server returned HTTP ${res.status}` };
-                }
-                // Soft failure — remember it and try next candidate
-                lastFailResponse = { ok: false, reason: data.reason || 'api_error', message: data.message || `Server returned HTTP ${res.status}` };
-                continue;
-            }
-            bootstrapData = data;
-            break;
-        } catch (err) {
-            lastError = err;
-        }
-    }
-
-    if (!bootstrapData) {
-        if (lastFailResponse) return lastFailResponse;
-        return {
-            ok: false,
-            reason: lastError?.name === 'TimeoutError' || lastError?.name === 'AbortError' ? 'timeout' : 'network_error',
-            message: lastError ? `Connection failed: ${lastError.message}` : 'Server unreachable',
-        };
-    }
+    const bootstrapRes = await postBootstrapWithFallback({ slug, email, hwId, isDev });
+    if (bootstrapRes.fail) return bootstrapRes.fail;
+    const bootstrapData = bootstrapRes.bootstrapData;
 
     // ── Persist license token ──────────────────────────────────────────
     try {
@@ -907,10 +931,6 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
     }
 
     const isDev = !app.isPackaged || process.env.NODE_ENV !== 'production';
-    const primaryBase = process.env.NEXUS_API_URL || (isDev ? 'http://localhost:3001' : 'https://api.nexusos.com.ng');
-    const candidateBases = isDev
-        ? Array.from(new Set([primaryBase, 'http://localhost:3001', 'http://127.0.0.1:3001', 'http://localhost:3000', 'https://api.nexusos.com.ng']))
-        : [primaryBase];
     const db = ensureDatabaseInitialized();
 
     // ── 1. Bootstrap ──────────────────────────────────────────────────────────
@@ -920,49 +940,9 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
         if (hwRow?.value) hwId = hwRow.value;
     } catch (_) {}
 
-    let bootstrapData;
-    let successfulBase = primaryBase;
-    let lastError = null;
-
-    // Dev: soft failures fall through to next candidate; hard failures short-circuit.
-    const HARD_FAIL_REASONS_CC = new Set(['slug_mismatch', 'hardware_mismatch', 'bad_request']);
-    let lastFailResponseCC = null;
-
-    for (const baseUrl of candidateBases) {
-        try {
-            const res = await fetch(`${baseUrl}/api/sync/bootstrap`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ slug, email, hardware_id: hwId }),
-                signal: AbortSignal.timeout(isDev ? 4000 : 14000),
-            });
-            const json = await res.json();
-            if (!res.ok || !json.ok) {
-                if (HARD_FAIL_REASONS_CC.has(json.reason)) {
-                    return { ok: false, reason: json.reason, message: json.message || `Bootstrap failed (HTTP ${res.status})` };
-                }
-                lastFailResponseCC = { ok: false, reason: json.reason || 'api_error', message: json.message || `Bootstrap failed (HTTP ${res.status})` };
-                continue;
-            }
-            bootstrapData = json;
-            successfulBase = baseUrl;
-            break;
-        } catch (err) {
-            lastError = err;
-        }
-    }
-
-    if (!bootstrapData) {
-        if (lastFailResponseCC) return lastFailResponseCC;
-        const isTimeout = lastError?.name === 'TimeoutError' || lastError?.name === 'AbortError';
-        return {
-            ok: false,
-            reason: isTimeout ? 'timeout' : 'network_error',
-            message: isTimeout
-                ? 'Request timed out. Check your internet connection and try again.'
-                : `Connection failed: ${lastError?.message || 'Server unreachable'}`,
-        };
-    }
+    const bootstrapRes = await postBootstrapWithFallback({ slug, email, hwId, isDev });
+    if (bootstrapRes.fail) return bootstrapRes.fail;
+    const { bootstrapData, successfulBase } = bootstrapRes;
 
     // Persist bootstrap metadata (mirror sync:cloud-bootstrap behaviour)
     try {
