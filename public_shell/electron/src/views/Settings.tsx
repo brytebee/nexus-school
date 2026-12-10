@@ -363,39 +363,10 @@ export function Settings({ onResetSuccess, onTabChange }: SettingsProps) {
     }
   }, [identity]);
 
-  // Debounced slug availability check — fires 700ms after user stops typing
+  // Parent Portal URL Slug is centrally managed and locked in Desktop Settings.
   useEffect(() => {
-    if (!portalSlug || portalSlug.length < 3 || portalSlug.length > 60) {
-      setSlugStatus('idle');
-      setSlugStatusMsg('');
-      return;
-    }
-    if (slugDebounceRef.current) clearTimeout(slugDebounceRef.current);
-    setSlugStatus('checking');
+    setSlugStatus('idle');
     setSlugStatusMsg('');
-    slugDebounceRef.current = setTimeout(async () => {
-      try {
-        const result = await (window as any).electronAPI?.slug?.checkAvailability(portalSlug);
-        if (!result) { setSlugStatus('idle'); return; }
-        if (result.offline) {
-          setSlugStatus('offline');
-          setSlugStatusMsg('⚠️ Offline — slug saved locally without online verification.');
-        } else if (result.ok && result.available) {
-          setSlugStatus('available');
-          setSlugStatusMsg('✅ Available — this slug is not taken.');
-        } else if (result.ok && !result.available) {
-          setSlugStatus('taken');
-          setSlugStatusMsg('❌ Slug already taken by another school.');
-        } else {
-          setSlugStatus('error');
-          setSlugStatusMsg(result.message || 'Could not verify.');
-        }
-      } catch {
-        setSlugStatus('offline');
-        setSlugStatusMsg('⚠️ Offline — could not verify online.');
-      }
-    }, 700);
-    return () => { if (slugDebounceRef.current) clearTimeout(slugDebounceRef.current); };
   }, [portalSlug]);
 
   // On mount: check if this launch was triggered by a user-initiated restore
@@ -1032,7 +1003,7 @@ export function Settings({ onResetSuccess, onTabChange }: SettingsProps) {
         principalPhone,
         phone,
         email,
-        portalSlug: portalSlug.toLowerCase().replace(/[^a-z0-9-]/g, '') || undefined,
+        portalSlug: identity?.portalSlug || portalSlug.toLowerCase().replace(/[^a-z0-9-]/g, '') || undefined,
         themePrimary,
         themeSecondary,
         stampStyle,
@@ -1941,48 +1912,24 @@ export function Settings({ onResetSuccess, onTabChange }: SettingsProps) {
           </div>
 
           <div className="form-group">
-            <label>Parent Portal URL Slug</label>
+            <label>Parent Portal URL Slug <span style={{ fontSize: '10px', color: '#94a3b8', fontWeight: 500 }}>(Managed Centrally)</span></label>
             <input
               type="text"
               id="school-portalslug-input"
               className="modern-input"
-              placeholder="e.g. green-valley-high"
+              placeholder="Assigned during Cloud Connect"
               value={portalSlug}
-              onChange={(e) => setPortalSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))}
+              disabled
+              readOnly
+              style={{ opacity: 0.65, cursor: 'not-allowed', background: 'rgba(255,255,255,0.03)' }}
             />
-            {portalSlug.length > 0 && portalSlug.length < 3 && (
-              <span style={{ fontSize: '10px', color: '#ff4444', display: 'block', marginTop: '4px' }}>
-                ❌ Too short (minimum 3 characters)
-              </span>
-            )}
-            {portalSlug.length > 60 && (
-              <span style={{ fontSize: '10px', color: '#ff4444', display: 'block', marginTop: '4px' }}>
-                ❌ Too long (maximum 60 characters)
-              </span>
-            )}
             <span style={{ fontSize: '10px', color: 'var(--text-dim)', display: 'block', marginTop: '4px' }}>
-              Your portal will be accessible at:{' '}
+              Portal URL:{' '}
               <strong>https://sch.nexusos.com.ng/{portalSlug || 'your-slug'}/parent</strong>
             </span>
-            {/* Live slug availability indicator */}
-            {slugStatus === 'checking' && (
-              <span style={{ fontSize: '10px', color: 'var(--text-dim)', display: 'block', marginTop: '6px' }}>🔍 Checking availability…</span>
-            )}
-            {slugStatus === 'available' && (
-              <span style={{ fontSize: '10px', color: '#22c55e', display: 'block', marginTop: '6px', fontWeight: 600 }}>{slugStatusMsg}</span>
-            )}
-            {slugStatus === 'taken' && (
-              <span style={{ fontSize: '10px', color: '#ef4444', display: 'block', marginTop: '6px', fontWeight: 600 }}>{slugStatusMsg}</span>
-            )}
-            {slugStatus === 'offline' && (
-              <span style={{ fontSize: '10px', color: '#fbbf24', display: 'block', marginTop: '6px' }}>{slugStatusMsg}</span>
-            )}
-            {slugStatus === 'error' && (
-              <span style={{ fontSize: '10px', color: '#f97316', display: 'block', marginTop: '6px' }}>{slugStatusMsg}</span>
-            )}
-            {slugStatus === 'idle' && portalSlug.length >= 3 && (
-              <span style={{ fontSize: '10px', color: 'var(--text-dim)', display: 'block', marginTop: '6px' }}>Type to check availability…</span>
-            )}
+            <span style={{ fontSize: '10px', color: '#94a3b8', display: 'block', marginTop: '4px' }}>
+              🔒 Centrally assigned via Cloud Connect / Sovereign Onboarding — editing is disabled here.
+            </span>
           </div>
 
 

@@ -47,14 +47,28 @@ jobs:
         working-directory: public_shell/electron
 
       - name: Inject Production environment keys and enable .env packaging
+        env:
+          PAYSTACK_SECRET_KEY: ${{ secrets.PAYSTACK_SECRET_KEY }}
+          PAYSTACK_PUBLIC_KEY: ${{ secrets.PAYSTACK_PUBLIC_KEY }}
+          NEXUS_API_SECRET: ${{ secrets.NEXUS_API_SECRET }}
+          NEXUS_API_URL: ${{ secrets.NEXUS_API_URL }}
+          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
         run: |
-          echo "PAYSTACK_SECRET_KEY=${{ secrets.PAYSTACK_SECRET_KEY }}"   >> .env
-          echo "PAYSTACK_PUBLIC_KEY=${{ secrets.PAYSTACK_PUBLIC_KEY }}"   >> .env
-          echo "NEXUS_API_SECRET=${{ secrets.NEXUS_API_SECRET }}"         >> .env
-          echo "NEXUS_API_URL=${{ secrets.NEXUS_API_URL }}"               >> .env
-          echo "CLOUDINARY_API_SECRET=${{ secrets.CLOUDINARY_API_SECRET }}" >> .env
-          echo "CLOUDINARY_API_KEY=${{ secrets.CLOUDINARY_API_KEY }}"     >> .env
-          echo "CLOUDINARY_CLOUD_NAME=${{ secrets.CLOUDINARY_CLOUD_NAME }}" >> .env
+          MISSING=""
+          for var in NEXUS_API_URL NEXUS_API_SECRET CLOUDINARY_CLOUD_NAME CLOUDINARY_API_KEY CLOUDINARY_API_SECRET; do
+            if [ -z "${!var}" ]; then
+              MISSING="${MISSING} ${var}"
+            fi
+          done
+          if [ -n "$MISSING" ]; then
+            echo "::error::Missing required GitHub release secret(s):${MISSING}"
+            exit 1
+          fi
+          for var in PAYSTACK_SECRET_KEY PAYSTACK_PUBLIC_KEY NEXUS_API_SECRET NEXUS_API_URL CLOUDINARY_API_SECRET CLOUDINARY_API_KEY CLOUDINARY_CLOUD_NAME; do
+            printf '%s=%s\n' "$var" "${!var}" >> .env
+          done
           node -e "
             const fs = require('fs');
             const pkg = JSON.parse(fs.readFileSync('package.json'));

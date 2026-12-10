@@ -4,6 +4,7 @@ import { useClassArms } from "../hooks/useClassArms";
 import { useTermConfig } from "../hooks/useTermConfig";
 import { Combobox } from "../components/Combobox";
 import { GradeAuditModal } from "../components/GradeAuditModal";
+import { isResultStudentGraded } from "../lib/resultPublishHelpers";
 
 interface StudentResult {
   id: string;
@@ -170,11 +171,9 @@ export function ResultStudio() {
         return true;
       });
     }
-    // Standard: honour skipZeroGrades (but never drop ILS students by average)
+    // Standard & Mixed Scope=all: honour skipZeroGrades using curriculum-aware grading check
     if (skipZeroGrades || skipUngraded) {
-      return queryResults.filter((s: any) =>
-        (s.average ?? 0) > 0 || Array.isArray(s.il_subjects) || s.curriculum_type === 'ILS'
-      );
+      return queryResults.filter((s: any) => isResultStudentGraded(s));
     }
     return queryResults;
   };
@@ -478,9 +477,9 @@ export function ResultStudio() {
       s.fee_status !== 'cleared' && s.feeStatus !== 'cleared'
     );
 
-    // 2. Grading Completeness
-    const graded = students.filter((s: any) => (s.average ?? 0) > 0);
-    const ungraded = students.filter((s: any) => (s.average ?? 0) <= 0);
+    // 2. Grading Completeness (supports both Standard numeric averages and ILS/ACE PAC records)
+    const graded = students.filter((s: any) => isResultStudentGraded(s));
+    const ungraded = students.filter((s: any) => !isResultStudentGraded(s));
 
     // Strategy C: All students with completed grades qualify to be published to the cloud portal.
     // Cleared students are immediately claimable; owing students are held in Locked status on the portal.
@@ -722,7 +721,11 @@ export function ResultStudio() {
       });
 
       if (res?.ok) {
-        setPublishStatus("✅ Published " + (res.published || 0) + " results successfully!");
+        const notes: string[] = [];
+        if (res.skippedNoPhone > 0) notes.push(`${res.skippedNoPhone} skipped — no parent phone`);
+        if (res.skipped > 0) notes.push(`${res.skipped} failed`);
+        const suffix = notes.length > 0 ? ` (${notes.join(' · ')})` : "";
+        setPublishStatus("✅ Published " + (res.published || 0) + " results successfully!" + suffix);
       } else {
         const errMsg = res?.message || res?.error || "Unknown error";
         setPublishStatus("❌ Failed: " + errMsg);
@@ -2268,9 +2271,9 @@ export function ResultStudio() {
               return true;
             });
           }
-          // Standard students: use existing skipZeroGrades logic
+          // Standard & Mixed Scope=all: honour skipZeroGrades for both Standard and ILS/ACE students
           return skipZeroGrades
-            ? queryResults.filter((s) => (s.average ?? 0) > 0)
+            ? queryResults.filter((s) => isResultStudentGraded(s))
             : queryResults;
         })();
         return (

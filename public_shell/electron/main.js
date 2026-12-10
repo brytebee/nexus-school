@@ -1411,7 +1411,7 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
     identityPacket = {
         ...identityPacket,
         name: resolvedSchoolName,
-        portalSlug: slug,
+        portalSlug: portalSlug,
         logoUrl: resolvedLogoUrl,
         logoBase64: logoBase64 || identityPacket.logoBase64,
         themePrimary: bindData?.theme?.primaryColor || bootstrapData.school?.theme_primary || identityPacket.themePrimary,
@@ -8943,14 +8943,34 @@ ipcMain.handle("save-identity", (event, newIdentity) => {
       identityFilePath = require('path').join(userDataPath, "identity.json");
     }
 
-    identityPacket = { ...identityPacket, ...newIdentity };
+    // Prevent local save-identity edits from overwriting a centrally synced portalSlug
+    const dbForSlug = (() => { try { return database.getDb(); } catch (_) { return null; } })();
+    const existingSyncedSlug = (() => {
+      try {
+        const s = dbForSlug?.prepare("SELECT value FROM app_settings WHERE key = 'portal_slug'").get()?.value;
+        return (s && String(s).trim()) || identityPacket?.portalSlug || null;
+      } catch (_) {
+        return identityPacket?.portalSlug || null;
+      }
+    })();
+
+    const mergedIdentity = { ...identityPacket, ...newIdentity };
+    if (existingSyncedSlug && existingSyncedSlug !== 'sch') {
+      mergedIdentity.portalSlug = existingSyncedSlug;
+    }
+
+    identityPacket = mergedIdentity;
     fs.writeFileSync(identityFilePath, JSON.stringify(identityPacket, null, 2));
     console.log("[Electron] Identity saved locally.");
 
     // ── Keep app_settings.school_identity and school_name in sync
     try {
-      const db = database.getDb();
+      const db = dbForSlug || database.getDb();
       db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('school_identity', ?)").run(JSON.stringify(identityPacket));
+      if (identityPacket.portalSlug) {
+        db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('portal_slug', ?)").run(identityPacket.portalSlug);
+        db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('school_slug', ?)").run(identityPacket.portalSlug);
+      }
       if (identityPacket.name) {
         db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('school_name', ?)").run(identityPacket.name);
       }
@@ -9716,9 +9736,10 @@ ipcMain.handle("results:publish", async (event, { term, academicSession, student
       identity = JSON.parse(require("fs").readFileSync(identityFilePath, "utf8"));
     } catch (_) {}
 
-    const slug = identity.portalSlug;
+    const resolvedSlug = (identity.portalSlug && String(identity.portalSlug).trim()) || resolveSchoolSlug(db);
+    const slug = resolvedSlug && resolvedSlug !== "sch" ? resolvedSlug : "";
     if (!slug) {
-      return { ok: false, error: "No portal slug configured. Go to Settings → School Metadata and set your portal slug." };
+      return { ok: false, error: "No portal slug configured. Connect to Nexus Cloud in Settings → Cloud Connect to sync your assigned portal slug." };
     }
 
     const NEXUS_API        = process.env.NEXUS_API_URL    || "https://api.nexusos.com.ng";
@@ -9733,15 +9754,19 @@ ipcMain.handle("results:publish", async (event, { term, academicSession, student
     }
     event.sender.send("publish:progress", { stage: "generating", message: "Stage 1/2: Preparing result PDFs & save-points…" });
 
-    const { results, parentMap, skipped, total, cachedCount = 0 } =
+    const { results, parentMap, skipped, skippedNoPhone = 0, total, cachedCount = 0, lastError = null } =
       await resultDispatcher.compileBatchAndUpload(db, term, academicSession, baseDir, studentIds, Boolean(forceRecompile), templateId || 'clean_slate');
 
     if (results.length === 0) {
-      return { 
-        ok: false, 
-        error: total === 0 
-          ? `No students with results found for ${term} ${academicSession}. Ensure scores have been entered for this term.`
-          : `Failed to compile result PDFs for all ${total} student(s). Check application logs for details.` 
+      const errorDetail = total === 0
+        ? (skippedNoPhone > 0
+            ? `Skipped ${skippedNoPhone} student(s) because parent phone numbers are missing.`
+            : `No students with results found for ${term} ${academicSession}. Ensure scores have been entered for this term.`)
+        : `Failed to compile/upload result PDFs for all ${total} student(s)${lastError ? `: ${lastError}` : ". Check application logs for details."}`;
+      return {
+        ok: false,
+        error: errorDetail,
+        skippedNoPhone,
       };
     }
 
@@ -9763,9 +9788,9 @@ ipcMain.handle("results:publish", async (event, { term, academicSession, student
             "x-nexus-secret": NEXUS_API_SECRET,
           },
           body: JSON.stringify({
-            schoolId:        identity.schoolId || slug,
-            schoolName:      identity.name,
-            themePrimary:    identity.themePrimary,
+            schoolId:        identity.schoolId || syncWorker.getSchoolId(db) || slug,
+            schoolName:      identity.name || identityPacket?.name,
+            themePrimary:    identity.themePrimary || identityPacket?.themePrimary,
             term,
             academicSession,
             parentMap,
@@ -9792,6 +9817,7 @@ ipcMain.handle("results:publish", async (event, { term, academicSession, student
       ok:             true,
       published:      results.length,
       skipped,
+      skippedNoPhone,
       total,
       publishedTerms: data.publishedTerms,
     };

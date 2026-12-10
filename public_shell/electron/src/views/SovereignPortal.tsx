@@ -147,15 +147,9 @@ export function SovereignPortal() {
   };
 
   const handleSaveSlug = async () => {
-    try {
-      await window.electronAPI.saveIdentity({ portalSlug: domainSlug });
-      setToastMsg('Portal Configuration saved successfully!');
-      setTimeout(() => setToastMsg(''), 3000);
-      fetchPortalInfo(); // reload settings
-      setIsSettingsOpen(false);
-    } catch (err) {
-      alert('Failed to save portal configuration.');
-    }
+    setToastMsg('🔒 Portal slug is managed centrally via Nexus Cloud and cannot be edited locally.');
+    setTimeout(() => setToastMsg(''), 3500);
+    setIsSettingsOpen(false);
   };
 
   return (
@@ -241,20 +235,21 @@ export function SovereignPortal() {
         <div style={{ padding: '24px', flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '20px' }}>
           <p style={{ fontSize: '11px', fontWeight: 700, color: 'var(--accent)', textTransform: 'uppercase', letterSpacing: '0.12em', margin: 0 }}>Domain Slug</p>
           <div className="form-group">
-            <label style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-dim)' }}>Domain Slug <span style={{ fontSize: '10px', color: 'var(--text-dim)' }}>(locked to .edu.nexus)</span></label>
+            <label style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-dim)' }}>Domain Slug <span style={{ fontSize: '10px', color: 'var(--text-dim)' }}>(Managed Centrally · .edu.nexus)</span></label>
             <div style={{ display: 'flex', alignItems: 'center', gap: 0 }}>
               <input 
                 type="text" 
                 id="portal-slug-input" 
                 className="modern-input" 
-                placeholder="Auto-derived from school name" 
-                style={{ borderRadius: '8px 0 0 8px', flex: 1 }} 
+                placeholder="Assigned via Nexus Cloud" 
+                style={{ borderRadius: '8px 0 0 8px', flex: 1, opacity: 0.65, cursor: 'not-allowed' }} 
                 value={domainSlug}
-                onChange={(e) => setDomainSlug(e.target.value)}
+                disabled
+                readOnly
               />
               <span style={{ background: 'rgba(0,229,255,0.1)', border: '1px solid rgba(0,229,255,0.2)', borderLeft: 'none', padding: '10px 14px', borderRadius: '0 8px 8px 0', fontSize: '12px', color: 'var(--accent)', whiteSpace: 'nowrap', fontWeight: 700 }}>.edu.nexus</span>
             </div>
-            <p style={{ fontSize: '10px', color: 'var(--text-dim)', margin: '4px 0 0 0', fontStyle: 'italic' }}>Leave blank to auto-generate. QR code encodes the real LAN IP.</p>
+            <p style={{ fontSize: '10px', color: 'var(--text-dim)', margin: '4px 0 0 0', fontStyle: 'italic' }}>🔒 Portal slug is centrally managed and cannot be edited locally.</p>
           </div>
         </div>
 
