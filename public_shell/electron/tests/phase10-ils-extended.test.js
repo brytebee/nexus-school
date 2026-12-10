@@ -514,7 +514,7 @@ describe('G. Dispatch & Publish Stamp Resolution & Extension Safeguards', () => 
     const url = saveBase64Image(svgData, 'stamp_test', tempDir);
     expect(url).toMatch(/\.svg$/);
     expect(url).not.toMatch(/\.svg\+xml$/);
-    require('fs').rmSync(tempDir, { recursive: true, force: true });
+    try { require('fs').rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch (_) {}
   });
 
   it('G2. saveBase64Image normalizes jpeg extension to .jpg', () => {
@@ -522,7 +522,7 @@ describe('G. Dispatch & Publish Stamp Resolution & Extension Safeguards', () => 
     const tempDir = require('fs').mkdtempSync(require('path').join(require('os').tmpdir(), 'test_jpeg_'));
     const url = saveBase64Image(jpegData, 'photo_test', tempDir);
     expect(url).toMatch(/\.jpg$/);
-    require('fs').rmSync(tempDir, { recursive: true, force: true });
+    try { require('fs').rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch (_) {}
   });
 
   it('G3. generateILSHTMLPages embeds custom base64 stamp into HTML', () => {
@@ -536,7 +536,7 @@ describe('G. Dispatch & Publish Stamp Resolution & Extension Safeguards', () => 
     const html = generateILSHTMLPages(payload, null, tempDir);
     expect(html).toContain('stamp_stu1');
     expect(html).toMatch(/stamp_stu1_[a-z0-9]+\.png/);
-    require('fs').rmSync(tempDir, { recursive: true, force: true });
+    try { require('fs').rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch (_) {}
   });
 
   it('G4. generateILSHTMLPages generates dynamic SVG stamp when stampStyle is set', () => {
@@ -549,6 +549,6 @@ describe('G. Dispatch & Publish Stamp Resolution & Extension Safeguards', () => 
     const html = generateILSHTMLPages(payload, null, tempDir);
     expect(html).toContain('stamp_stu2');
     expect(html).toMatch(/stamp_stu2_[a-z0-9]+\.svg/);
-    require('fs').rmSync(tempDir, { recursive: true, force: true });
+    try { require('fs').rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch (_) {}
   });
 });

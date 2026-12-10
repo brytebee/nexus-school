@@ -33,7 +33,9 @@ describe('CSV Relational Sanitization & Dry-Run Tests', () => {
   afterEach(() => {
     server.clearData();
     if (tmpDir && fs.existsSync(tmpDir)) {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      } catch (_) {}
     }
   });
 

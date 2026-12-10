@@ -50,7 +50,9 @@ describe('Phase 11 — Activation Security Gate', () => {
   afterEach(() => {
     if (db) db.close();
     if (tmpDir && fs.existsSync(tmpDir)) {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      } catch (_) {}
     }
   });
 

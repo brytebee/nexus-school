@@ -618,6 +618,8 @@ describe('S10-12: ILS Class Dispatch & Stamp Parity', () => {
     expect(html).toContain('stamp_STU-ILS-02');
     expect(html).toMatch(/\.svg/);
 
-    require('fs').rmSync(tempDir, { recursive: true, force: true });
+    try {
+      require('fs').rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    } catch (_) {}
   });
 });

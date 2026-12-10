@@ -17,6 +17,11 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Preflight verify GH_TOKEN for nexus-school-releases
+        run: gh api repos/brytebee/nexus-school-releases --jq .full_name
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
         with:
@@ -139,6 +144,7 @@ jobs:
         working-directory: public_shell/electron
 
       - name: Upload macOS DMG artifact (backup)
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: nexusschoolos-mac-dmg
