@@ -3,6 +3,7 @@ import { useLicense } from "../hooks/useLicense";
 import { useClassArms } from "../hooks/useClassArms";
 import { useTermConfig } from "../hooks/useTermConfig";
 import { Combobox } from "../components/Combobox";
+import { GradeAuditModal } from "../components/GradeAuditModal";
 
 interface StudentResult {
   id: string;
@@ -192,6 +193,7 @@ export function ResultStudio() {
   const [publishProgress, setPublishProgress] = useState("");
   const [publishStatus, setPublishStatus] = useState("");
   const [forceRecompile, setForceRecompile] = useState(false);
+  const [isAuditModalOpen, setIsAuditModalOpen] = useState(false);
 
   // Listen to IPC portal publish progress updates
   useEffect(() => {
@@ -333,7 +335,7 @@ export function ResultStudio() {
     setPreviewActive(true);
 
     try {
-      const session = selectedSession || globalSession || "2025/2026";
+      const session = selectedSession || globalSession || "2026/2027";
       const term = selectedTerm || globalTerm || "First Term";
       setCurrentTerm(term);
 
@@ -485,7 +487,7 @@ export function ResultStudio() {
     const publishable = graded;
 
     // 3. Academic Calendar & Term Configuration Verification
-    const evalSession = targetSession || selectedSession || globalSession || "2025/2026";
+    const evalSession = targetSession || selectedSession || globalSession || "2026/2027";
     const evalTerm = targetTerm || selectedTerm || globalTerm || "First Term";
 
     let liveTermConfig: any = {
@@ -647,7 +649,7 @@ export function ResultStudio() {
     setDispatchStatus("⏳ Dispatching to " + targetStudents.length + " student(s)…");
     try {
       const term = selectedTerm || globalTerm || "First Term";
-      const session = selectedSession || globalSession || "2025/2026";
+      const session = selectedSession || globalSession || "2026/2027";
       const channels = [];
       if (sendWA) channels.push("whatsapp");
       if (sendEmail) channels.push("email");
@@ -700,7 +702,7 @@ export function ResultStudio() {
     }
 
     const term = selectedTerm || globalTerm || "First Term";
-    const session = selectedSession || globalSession || "2025/2026";
+    const session = selectedSession || globalSession || "2026/2027";
 
     const audited = await auditPrePublishDryRun(targetStudents, "Publishing to Portal", session, term);
     if (!audited || !audited.length) return;
@@ -776,7 +778,7 @@ export function ResultStudio() {
     try {
       const identity = await window.electronAPI.getIdentity();
       const cfg = await window.electronAPI.getTermConfig();
-      const session = selectedSession || globalSession || "2025/2026";
+      const session = selectedSession || globalSession || "2026/2027";
       const term = selectedTerm || globalTerm || "First Term";
       const termConfig = {
         ...cfg,
@@ -927,7 +929,7 @@ export function ResultStudio() {
     setRemarksSaveStatus("⏳ Saving remarks...");
     try {
       const cfg = await window.electronAPI.getTermConfig();
-      const session = cfg?.academic_session || "2025/2026";
+      const session = cfg?.academic_session || "2026/2027";
       const term = cfg?.term || "First Term";
       const payload = remarksData.map((s) => ({
         student_id: s.id,
@@ -1005,6 +1007,15 @@ export function ResultStudio() {
               {genStatus}
             </span>
           )}
+          <button
+            type="button"
+            onClick={() => setIsAuditModalOpen(true)}
+            className="secondary-btn"
+            style={{ padding: "7px 14px", fontSize: "12px", cursor: "pointer" }}
+            title="Inspect append-only log of score entries, overwrites, and deletions"
+          >
+            🛡️ Score Audit Log
+          </button>
         </div>
       </div>
 
@@ -2534,6 +2545,7 @@ export function ResultStudio() {
         </div>
         );
       })()}
+      <GradeAuditModal open={isAuditModalOpen} onClose={() => setIsAuditModalOpen(false)} />
     </div>
   );
 }

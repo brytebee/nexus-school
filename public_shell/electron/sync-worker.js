@@ -5,6 +5,7 @@ const { getMatchableDigits } = require("./phone-utils");
 const { normalizeAttendanceStatus } = require("./attendance-monitoring");
 const path = require("path");
 const crypto = require("crypto");
+const { cloudFetch, downloadPhotoAsDataUri } = require("./cloud-http.js");
 
 let syncTimer = null;
 let isSyncing = false;
@@ -172,7 +173,7 @@ async function pushSchoolDelta() {
   } catch (_) {}
 
   const termConfig = db.prepare("SELECT academic_session, term FROM school_term_config WHERE id = 1").get() || {
-    academic_session: "2025/2026",
+    academic_session: "2026/2027",
     term: "First Term"
   };
 
@@ -791,7 +792,7 @@ async function pullOnlineAdmissions() {
   const ackIds = [];
 
   const termConfig = db.prepare("SELECT academic_session, term FROM school_term_config WHERE id = 1").get() || {
-    academic_session: "2025/2026",
+    academic_session: "2026/2027",
     term: "First Term",
   };
 
@@ -799,19 +800,7 @@ async function pullOnlineAdmissions() {
     try {
       // Offline-first photo ingestion: Convert remote HTTP/Cloudinary URLs into base64 data URIs
       // so student photos render offline and never depend on external network connectivity
-      let photoDataUri = cand.photoUrl || null;
-      if (cand.photoUrl && (cand.photoUrl.startsWith('http://') || cand.photoUrl.startsWith('https://'))) {
-        try {
-          const imgRes = await fetch(cand.photoUrl);
-          if (imgRes.ok) {
-            const arrayBuffer = await imgRes.arrayBuffer();
-            const mimeType = imgRes.headers.get('content-type') || 'image/jpeg';
-            photoDataUri = `data:${mimeType};base64,${Buffer.from(arrayBuffer).toString('base64')}`;
-          }
-        } catch (imgErr) {
-          console.warn(`[Sync Worker] Could not fetch remote photo for ${cand.studentName}:`, imgErr.message);
-        }
-      }
+      const photoDataUri = await downloadPhotoAsDataUri(cand.photoUrl, { label: 'SyncWorker:Photo' });
 
       db.transaction(() => {
         // Resolve student ID
@@ -1184,8 +1173,11 @@ async function pushClassesToWebsite() {
     } catch (_) {}
 
     let globalGradingConfig = null;
+    let activeTermConfig = { academic_session: "2026/2027", term: "First Term" };
     try {
-      const tcRow = db.prepare("SELECT grading_scale, attendance_score_weight, include_attendance_in_grades, show_attendance, show_position FROM school_term_config WHERE id = 1").get() || {};
+      const tcRow = db.prepare("SELECT academic_session, term, grading_scale, attendance_score_weight, include_attendance_in_grades, show_attendance, show_position FROM school_term_config WHERE id = 1").get() || {};
+      if (tcRow.academic_session) activeTermConfig.academic_session = tcRow.academic_session;
+      if (tcRow.term) activeTermConfig.term = tcRow.term;
       if (gradingConfigResolver?.resolveSectionResultConfig) {
         const eff = gradingConfigResolver.resolveSectionResultConfig({
           className: '',
@@ -1232,6 +1224,8 @@ async function pushClassesToWebsite() {
         ...(departmentsUpdatedAt ? { departmentsUpdatedAt } : {}),
         globalGradingConfig,
         defaultAssessmentComponents: globalGradingConfig?.components || undefined,
+        academicSession: activeTermConfig.academic_session,
+        termName: activeTermConfig.term,
         source: "desktop_sync",
       }),
     });
@@ -1352,6 +1346,43 @@ async function pushStaffRosterToWebsite(options = {}) {
       }
     } catch (_) {}
 
+    let ilsGrades = [];
+    let ilsWatermark = null;
+    try {
+      const wmRow = db.prepare("SELECT value FROM app_settings WHERE key = 'last_desktop_ils_grades_push_at'").get();
+      ilsWatermark = wmRow ? wmRow.value : null;
+      ilsGrades = ilsWatermark
+        ? db.prepare(`
+            SELECT student_id, academic_session, term, subject, pack_number, score, passed, teacher_id, created_at
+            FROM ils_records
+            WHERE created_at > ?
+            ORDER BY created_at ASC
+            LIMIT 1000
+          `).all(ilsWatermark)
+        : db.prepare(`
+            SELECT student_id, academic_session, term, subject, pack_number, score, passed, teacher_id, created_at
+            FROM ils_records
+            ORDER BY created_at ASC
+            LIMIT 1000
+          `).all();
+    } catch (_) {}
+
+    let gradeAuditLogs = [];
+    try {
+      const auditWmRow = db.prepare("SELECT value FROM app_settings WHERE key = 'last_grade_audit_push_id'").get();
+      const lastAuditId = parseInt(auditWmRow?.value || '0', 10) || 0;
+      gradeAuditLogs = db.prepare(`
+        SELECT id, student_id, student_name, class_name, subject, assessment,
+               academic_session, term, previous_score, new_score,
+               previous_breakdown, new_breakdown, action,
+               actor_teacher_id, actor_name, channel, ip_address, created_at
+        FROM grade_audit_logs
+        WHERE id > ? AND channel != 'desktop_sync'
+        ORDER BY id ASC
+        LIMIT 500
+      `).all(lastAuditId);
+    } catch (_) {}
+
     // 6. Gather desktop attendance (daily_attendance + subject_attendance + scope for cloud portal visibility)
     let attendance = [];
     try {
@@ -1379,9 +1410,16 @@ async function pushStaffRosterToWebsite(options = {}) {
       if (scRow?.value) attendanceScope = String(scRow.value).trim();
     } catch (_) {}
 
+    let activeTermConfig = { academic_session: "2026/2027", term: "First Term" };
+    try {
+      const tcRow = db.prepare("SELECT academic_session, term FROM school_term_config WHERE id = 1").get();
+      if (tcRow?.academic_session) activeTermConfig.academic_session = tcRow.academic_session;
+      if (tcRow?.term) activeTermConfig.term = tcRow.term;
+    } catch (_) {}
+
     const hasExplicitPurge = (Array.isArray(deletedStudentIds) && deletedStudentIds.length > 0) ||
       (Array.isArray(deletedTeacherIds) && deletedTeacherIds.length > 0);
-    if (!force && !hasExplicitPurge && teachers.length === 0 && students.length === 0 && deactivatedStudentIds.length === 0 && grades.length === 0) {
+    if (!force && !hasExplicitPurge && teachers.length === 0 && students.length === 0 && deactivatedStudentIds.length === 0 && grades.length === 0 && ilsGrades.length === 0 && gradeAuditLogs.length === 0) {
       return { ok: true, skipped: true, reason: "no_staff_or_students" };
     }
 
@@ -1409,6 +1447,8 @@ async function pushStaffRosterToWebsite(options = {}) {
         slug: portalSlug,
         portal_slug: portalSlug,
         attendanceScope,
+        academicSession: activeTermConfig.academic_session,
+        termName: activeTermConfig.term,
         fullTeacherRoster: true,
         emptyTeacherRoster: teachers.length === 0,
         deletedTeacherIds,
@@ -1421,6 +1461,8 @@ async function pushStaffRosterToWebsite(options = {}) {
         students,
         customSubjects,
         grades,
+        ilsGrades,
+        gradeAuditLogs,
         attendance,
         subjectAttendance,
       }),
@@ -1443,6 +1485,22 @@ async function pushStaffRosterToWebsite(options = {}) {
         const latestTs = grades[grades.length - 1].timestamp;
         if (latestTs) {
           db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('last_desktop_grades_push_at', ?)").run(latestTs);
+        }
+      } catch (_) {}
+    }
+    if (ilsGrades.length > 0) {
+      try {
+        const latestIlsTs = ilsGrades[ilsGrades.length - 1].created_at;
+        if (latestIlsTs) {
+          db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('last_desktop_ils_grades_push_at', ?)").run(latestIlsTs);
+        }
+      } catch (_) {}
+    }
+    if (gradeAuditLogs.length > 0) {
+      try {
+        const latestAuditId = gradeAuditLogs[gradeAuditLogs.length - 1].id;
+        if (latestAuditId) {
+          db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('last_grade_audit_push_id', ?)").run(String(latestAuditId));
         }
       } catch (_) {}
     }
@@ -1498,12 +1556,16 @@ async function pullStaffGradesFromWebsite() {
   const url = `${websiteUrl}/api/sync/staff/pull?schoolCloudId=${encodeURIComponent(schoolId)}${portalSlug ? `&slug=${encodeURIComponent(portalSlug)}` : ""}${since ? `&since=${encodeURIComponent(since)}` : ""}`;
 
   try {
-    const res = await fetch(url, {
-      headers: {
-        "x-sync-token": syncToken,
-        "x-nexus-sync-token": syncToken,
+    const res = await cloudFetch(
+      url,
+      {
+        headers: {
+          "x-sync-token": syncToken,
+          "x-nexus-sync-token": syncToken,
+        },
       },
-    });
+      { timeoutMs: 15000, maxAttempts: 2, label: "SyncWorker:StaffPull" }
+    );
     if (!res.ok) {
       const errText = await res.text().catch(() => res.statusText);
       console.warn(`[Sync Worker] pullStaffGradesFromWebsite HTTP ${res.status}: ${errText}`);
@@ -1515,13 +1577,31 @@ async function pullStaffGradesFromWebsite() {
       return { ok: false, reason: data.error };
     }
 
+    return reconcileStaffPullData(db, data);
+  } catch (err) {
+    console.warn("[Sync Worker] pullStaffGradesFromWebsite error (non-fatal):", err.message);
+    return { ok: false, error: err.message };
+  }
+}
+
+/**
+ * Reconciles /api/sync/staff/pull payload (grades, attendance, ILS PAC scores,
+ * subjects, teachers, allocations, admins, domains, departments) into SQLite.
+ */
+function reconcileStaffPullData(db, data) {
+  if (!db || !data || !data.ok) {
+    return { ok: false, reason: data?.error || "invalid_payload" };
+  }
+
     // ── 1. Reconcile student_records (grades with LWW & breakdown merging) ─
-    if (Array.isArray(data.grades) && data.grades.length > 0) {
+    const totalGradesAttempted = Array.isArray(data.grades) ? data.grades.length : 0;
+    let totalGradesSucceeded = 0;
+    if (totalGradesAttempted > 0) {
       let upsertGrade;
       let selectGradeBreakdown;
       try {
         selectGradeBreakdown = db.prepare(`
-          SELECT breakdown, timestamp FROM student_records 
+          SELECT score, breakdown, timestamp FROM student_records 
           WHERE student_id = ? AND subject = ? AND assessment = ? AND academic_session = ? AND term = ?
         `);
 
@@ -1585,6 +1665,13 @@ async function pullStaffGradesFromWebsite() {
                 }
               }
 
+              const actorTeacherId = g.teacherId || g.teacher_id || 'CLOUD_STAFF';
+              let prevStdRow = null;
+              if (selectGradeBreakdown) {
+                try { prevStdRow = selectGradeBreakdown.get(sId, subj, assess, sess, term); } catch (_) {}
+              }
+              const shouldLogAudit = !prevStdRow || !prevStdRow.timestamp || incomingTime >= prevStdRow.timestamp;
+
               upsertGrade.run(
                 sId,
                 subj,
@@ -1596,7 +1683,31 @@ async function pullStaffGradesFromWebsite() {
                 term,
                 incomingTime
               );
-            } catch (_) {}
+              totalGradesSucceeded++;
+              if (shouldLogAudit && typeof database.recordGradeAudit === 'function') {
+                database.recordGradeAudit(db, {
+                  studentId: sId,
+                  subject: subj,
+                  assessment: assess,
+                  academicSession: sess || '2026/2027',
+                  term: term || 'First Term',
+                  previousScore: prevStdRow ? prevStdRow.score : null,
+                  newScore: g.score ?? null,
+                  previousBreakdown: prevStdRow ? prevStdRow.breakdown : null,
+                  newBreakdown: breakdownStr,
+                  action: prevStdRow ? 'update' : 'insert',
+                  actorTeacherId,
+                  channel: 'desktop_sync',
+                });
+              }
+            } catch (gradeErr) {
+              const sid = g.studentId || g.student_id || 'unknown';
+              console.warn(`[Sync Worker] Skipped pulled grade for student ${sid} (${g.subject}): ${gradeErr.message}`);
+              try {
+                db.prepare("INSERT INTO sync_warnings (device_id, teacher_id, student_id, mismatched_subject) VALUES (?, ?, ?, ?)")
+                  .run('CLOUD_PULL', g.teacherId || g.teacher_id || 'website', String(sid), `grade:${g.subject || ''}:${gradeErr.message}`);
+              } catch (_) {}
+            }
           }
         });
         insertMany(data.grades);
@@ -1651,7 +1762,7 @@ async function pullStaffGradesFromWebsite() {
           for (const a of rows) {
             try {
               const sid = a.studentId || a.student_id;
-              const sess = a.academicSession || a.academic_session || termCfg.academic_session || '2025/2026';
+              const sess = a.academicSession || a.academic_session || termCfg.academic_session || '2026/2027';
               const trm = a.term || termCfg.term || 'First Term';
               const normStatus = normalizeAttendanceStatus(a.status, 'Absent');
               upsertAttendance.run(
@@ -1718,7 +1829,7 @@ async function pullStaffGradesFromWebsite() {
               if (!sid || !subj || !dt) continue;
               const lowStatus = String(sa.status || 'absent').trim().toLowerCase();
               const safeStatus = (lowStatus === 'present' || lowStatus === 'late' || lowStatus === 'absent') ? lowStatus : 'absent';
-              const sess = sa.academicSession || sa.academic_session || termCfg.academic_session || '2025/2026';
+              const sess = sa.academicSession || sa.academic_session || termCfg.academic_session || '2026/2027';
               const trm = sa.term || termCfg.term || 'First Term';
 
               const prev = checkSub.get(sid, subj, dt);
@@ -1741,17 +1852,25 @@ async function pullStaffGradesFromWebsite() {
     }
 
     // ── 3. Reconcile ils_records (ACE PAC scores with LWW) ──────────────────
-    if (Array.isArray(data.ilsGrades) && data.ilsGrades.length > 0) {
+    const totalIlsAttempted = Array.isArray(data.ilsGrades) ? data.ilsGrades.length : 0;
+    let totalIlsSucceeded = 0;
+    if (totalIlsAttempted > 0) {
+      let selectIlsExisting;
       let upsertIls;
       try {
+        selectIlsExisting = db.prepare(`
+          SELECT score, created_at FROM ils_records
+          WHERE student_id = ? AND academic_session = ? AND term = ? AND subject = ? AND pack_number = ?
+        `);
         upsertIls = db.prepare(`
           INSERT INTO ils_records
-            (student_id, academic_session, term, subject, pack_number, score, passed, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (student_id, academic_session, term, subject, pack_number, score, passed, teacher_id, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(student_id, academic_session, term, subject, pack_number)
           DO UPDATE SET
             score      = CASE WHEN excluded.score IS NOT NULL AND (created_at IS NULL OR excluded.created_at >= created_at) THEN excluded.score ELSE score END,
             passed     = CASE WHEN excluded.passed IS NOT NULL AND (created_at IS NULL OR excluded.created_at >= created_at) THEN excluded.passed ELSE passed END,
+            teacher_id = CASE WHEN excluded.teacher_id IS NOT NULL AND (created_at IS NULL OR excluded.created_at >= created_at) THEN excluded.teacher_id ELSE teacher_id END,
             created_at = CASE WHEN (created_at IS NULL OR excluded.created_at >= created_at) THEN excluded.created_at ELSE created_at END
         `);
       } catch (_) {}
@@ -1761,16 +1880,42 @@ async function pullStaffGradesFromWebsite() {
           for (const r of rows) {
             try {
               const incomingTime = r.updatedAt || r.updated_at || new Date().toISOString();
+              const stuId = r.studentId || r.student_id;
+              const sess = r.academicSession || r.academic_session || null;
+              const term = r.term || null;
+              const packNum = r.packNumber || r.pack_number;
+              const teacherId = r.teacherId || r.teacher_id || null;
+              const prevIls = selectIlsExisting ? selectIlsExisting.get(stuId, sess, term, r.subject, packNum) : null;
+              const shouldLogIls = !prevIls || !prevIls.created_at || incomingTime >= prevIls.created_at;
+              // SQLite better-sqlite3 rejects JS booleans; coerce Postgres boolean to 1/0.
+              const passedInt = (r.passed === undefined || r.passed === null) ? null : (r.passed ? 1 : 0);
+
               upsertIls.run(
-                r.studentId || r.student_id,
-                r.academicSession || r.academic_session || null,
-                r.term || null,
+                stuId,
+                sess,
+                term,
                 r.subject,
-                r.packNumber || r.pack_number,
+                packNum,
                 r.score ?? null,
-                r.passed ?? null,
+                passedInt,
+                teacherId,
                 incomingTime
               );
+              totalIlsSucceeded++;
+              if (shouldLogIls && typeof database.recordGradeAudit === 'function') {
+                database.recordGradeAudit(db, {
+                  studentId: stuId,
+                  subject: r.subject,
+                  assessment: `PAC ${packNum}`,
+                  academicSession: sess || '2026/2027',
+                  term: term || 'First Term',
+                  previousScore: prevIls ? prevIls.score : null,
+                  newScore: r.score ?? null,
+                  action: prevIls ? 'update' : 'insert',
+                  actorTeacherId: teacherId || 'CLOUD_STAFF',
+                  channel: 'desktop_sync',
+                });
+              }
             } catch (ilsErr) {
               const sid = r.studentId || r.student_id || 'unknown';
               console.warn(`[Sync Worker] Skipped pulled ils_record for student ${sid}: ${ilsErr.message}`);
@@ -2092,7 +2237,9 @@ async function pullStaffGradesFromWebsite() {
     }
 
     // ── 6. Update pull watermark ───────────────────────────────────────────
-    if (data.serverTime) {
+    const allGradesFailed = totalGradesAttempted > 0 && totalGradesSucceeded === 0;
+    const allIlsFailed = totalIlsAttempted > 0 && totalIlsSucceeded === 0;
+    if (data.serverTime && !allGradesFailed && !allIlsFailed) {
       try {
         db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('last_cloud_grades_pull_at', ?)").run(data.serverTime);
       } catch (_) {}
@@ -2100,8 +2247,157 @@ async function pullStaffGradesFromWebsite() {
 
     console.log(`[Sync Worker] pullStaffGradesFromWebsite: grades=${data.counts?.grades ?? 0}, attendance=${data.counts?.attendance ?? 0}, ils=${data.counts?.ilsGrades ?? 0}, subjects=${data.counts?.subjects ?? 0}, teachers=${data.counts?.teachers ?? 0}`);
     return { ok: true, pulled: data.counts };
+}
+
+function computeCbtQuestionHash(q) {
+  if (q?.hash) return String(q.hash);
+  if (q?.questionHash) return String(q.questionHash);
+  return crypto
+    .createHash("sha256")
+    .update(
+      String(q?.question_text ?? q?.questionText ?? "").trim() +
+      String(q?.option_a ?? q?.optionA ?? "").trim() +
+      String(q?.option_b ?? q?.optionB ?? "").trim() +
+      String(q?.option_c ?? q?.optionC ?? "").trim() +
+      String(q?.option_d ?? q?.optionD ?? "").trim() +
+      String(q?.correct_option ?? q?.correctOption ?? "A").trim().toUpperCase()
+    )
+    .digest("hex");
+}
+
+/**
+ * Reconciles NexPack CBT question banks (/api/sync/cbt) into local SQLite
+ * tables `cbt_question_banks` and `cbt_questions` idempotently.
+ */
+function reconcileCbtPacks(db, packs) {
+  if (!db || !Array.isArray(packs) || packs.length === 0) {
+    return { ok: true, banksSeeded: 0, questionsSeeded: 0 };
+  }
+
+  let banksSeeded = 0;
+  let questionsSeeded = 0;
+
+  const findBankByPackId = db.prepare("SELECT id FROM cbt_question_banks WHERE pack_id = ? LIMIT 1");
+  const findBankByNameSubject = db.prepare("SELECT id FROM cbt_question_banks WHERE name = ? AND subject = ? LIMIT 1");
+  const insertBank = db.prepare(`
+    INSERT INTO cbt_question_banks (name, subject, class_category, is_premium, pack_id)
+    VALUES (?, ?, ?, ?, ?)
+  `);
+  const updateBank = db.prepare(`
+    UPDATE cbt_question_banks
+    SET name = ?, subject = ?, class_category = ?, is_premium = ?, pack_id = COALESCE(?, pack_id)
+    WHERE id = ?
+  `);
+  const findQuestionByHash = db.prepare("SELECT id FROM cbt_questions WHERE bank_id = ? AND question_hash = ? LIMIT 1");
+  const findQuestionByText = db.prepare("SELECT id FROM cbt_questions WHERE bank_id = ? AND question_text = ? LIMIT 1");
+  const insertQuestion = db.prepare(`
+    INSERT INTO cbt_questions (
+      bank_id, question_text, option_a, option_b, option_c, option_d,
+      correct_option, marks, difficulty, question_hash
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  db.transaction(() => {
+    for (const pack of packs) {
+      const title = String(pack?.title || pack?.name || "").trim();
+      const subject = String(pack?.subject || pack?.class_category || "General").trim();
+      if (!title) continue;
+
+      const packId = pack?.pack_id ? String(pack.pack_id).trim() : null;
+      const classCategory = String(pack?.class_category || pack?.classCategory || "General").trim();
+      const isPremium = pack?.is_premium || pack?.isPremium ? 1 : 0;
+
+      let existingBank = packId ? findBankByPackId.get(packId) : null;
+      if (!existingBank) existingBank = findBankByNameSubject.get(title, subject);
+
+      let bankId;
+      if (existingBank) {
+        bankId = existingBank.id;
+        updateBank.run(title, subject, classCategory, isPremium, packId, bankId);
+      } else {
+        const res = insertBank.run(title, subject, classCategory, isPremium, packId);
+        bankId = res.lastInsertRowid;
+      }
+      banksSeeded++;
+
+      const questions = Array.isArray(pack?.questions) ? pack.questions : [];
+      for (const q of questions) {
+        const qText = String(q?.question_text ?? q?.questionText ?? "").trim();
+        if (!qText) continue;
+
+        const rawCorrect = String(q?.correct_option ?? q?.correctOption ?? "A").trim().toUpperCase();
+        const correctOption = ["A", "B", "C", "D"].includes(rawCorrect) ? rawCorrect : "A";
+        const rawDiff = String(q?.difficulty || "medium").trim().toLowerCase();
+        const difficulty = ["easy", "medium", "hard"].includes(rawDiff) ? rawDiff : "medium";
+        const marks = Number(q?.marks) > 0 ? Number(q.marks) : 1;
+        const hash = computeCbtQuestionHash(q);
+
+        const existingQ = findQuestionByHash.get(bankId, hash) || findQuestionByText.get(bankId, qText);
+        if (existingQ) continue;
+
+        insertQuestion.run(
+          bankId,
+          qText,
+          String(q?.option_a ?? q?.optionA ?? ""),
+          String(q?.option_b ?? q?.optionB ?? ""),
+          String(q?.option_c ?? q?.optionC ?? ""),
+          String(q?.option_d ?? q?.optionD ?? ""),
+          correctOption,
+          marks,
+          difficulty,
+          hash
+        );
+        questionsSeeded++;
+      }
+    }
+  })();
+
+  return { ok: true, banksSeeded, questionsSeeded };
+}
+
+/**
+ * Pulls question banks from the school website (/api/sync/cbt) and hydrates local SQLite.
+ */
+async function pullCbtBanksFromWebsite() {
+  const db = database.getDb();
+  const schoolId = getSchoolId(db);
+  if (!schoolId) return { ok: false, reason: "no_school_id" };
+
+  const websiteUrl = getSchoolWebsiteUrl(db);
+  if (!websiteUrl) return { ok: false, reason: "no_school_website_url" };
+
+  let syncToken = "";
+  try {
+    const row = db.prepare("SELECT value FROM app_settings WHERE key = 'school_website_sync_token'").get();
+    if (row?.value) syncToken = row.value.trim();
+  } catch (_) {}
+  if (!syncToken) syncToken = process.env.SCHOOL_WEBSITE_SYNC_TOKEN || getSyncToken(db);
+  if (!syncToken) return { ok: false, reason: "no_sync_token" };
+
+  const url = `${websiteUrl}/api/sync/cbt?school_cloud_id=${encodeURIComponent(schoolId)}`;
+  try {
+    const res = await cloudFetch(
+      url,
+      {
+        headers: {
+          "x-sync-token": syncToken,
+          "x-nexus-sync-token": syncToken,
+        },
+      },
+      { timeoutMs: 12000, maxAttempts: 2, label: "SyncWorker:CbtPull" }
+    );
+    if (!res.ok) {
+      const errText = await res.text().catch(() => res.statusText);
+      console.warn(`[Sync Worker] pullCbtBanksFromWebsite HTTP ${res.status}: ${errText}`);
+      return { ok: false, reason: `http_${res.status}` };
+    }
+    const data = await res.json();
+    if (!data?.ok) {
+      return { ok: false, reason: data?.error || "remote_error" };
+    }
+    return reconcileCbtPacks(db, data.packs || []);
   } catch (err) {
-    console.warn("[Sync Worker] pullStaffGradesFromWebsite error (non-fatal):", err.message);
+    console.warn("[Sync Worker] pullCbtBanksFromWebsite error (non-fatal):", err.message);
     return { ok: false, error: err.message };
   }
 }
@@ -3173,6 +3469,9 @@ module.exports = {
   pushClassesToWebsite,
   pushStaffRosterToWebsite,
   pullStaffGradesFromWebsite,
+  reconcileStaffPullData,
+  reconcileCbtPacks,
+  pullCbtBanksFromWebsite,
   gatherSyncPackage,
   dispatchSyncPackage,
   performSyncCycle,

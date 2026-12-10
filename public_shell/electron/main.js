@@ -38,6 +38,7 @@ const pulseBot     = require('./pulse-bot.js');
 const { ensureFeePulseTables, createFeePulseService } = require('./fee-pulse-service.js');
 const pulseExporter = require('./pulse-exporter.js');
 const syncWorker   = require('./sync-worker.js');
+const { cloudFetch, downloadPhotoAsDataUri, mapWithConcurrency, postBootstrapWithFallback } = require('./cloud-http.js');
 let receiptAnalysis = null;
 try { receiptAnalysis = require('./receipt-analysis.js'); } catch (e) { console.warn('[receipt-analysis] Failed to load (canvas/pdf-parse unavailable):', e.message); }
 const express = require('express');
@@ -778,93 +779,54 @@ ipcMain.handle("app-settings:set", (event, { key, value }) => {
  *
  * Payload: { slug: string; email: string; hardware_id?: string }
  */
-async function postBootstrapWithFallback({ slug, email, hwId, isDev }) {
-    const primaryBase = process.env.NEXUS_API_URL || (isDev ? 'http://localhost:3001' : 'https://api.nexusos.com.ng');
-    const candidateBases = isDev
-        ? Array.from(new Set([primaryBase, 'http://localhost:3001', 'http://127.0.0.1:3001', 'http://localhost:3000', 'https://api.nexusos.com.ng']))
-        : Array.from(new Set([primaryBase, 'https://api.nexusos.com.ng']));
+function getHardwareFingerprint() {
+    const cpus = os.cpus();
+    const isVirtualName = name => /^(utun|tun|tap|veth|docker|br-|bridge|vbox|vmnet|e1000g|awdl|llw|p2p)/i.test(name);
+    const ifaces = os.networkInterfaces();
+    const macs = Object.entries(ifaces)
+        .filter(([name]) => !isVirtualName(name))
+        .flatMap(([, list]) => list || [])
+        .filter(i => i && !i.internal && i.mac && i.mac !== '00:00:00:00:00:00')
+        .map(i => i.mac.toLowerCase())
+        .sort();
 
-    const HARD_FAIL_REASONS = new Set(['slug_mismatch', 'hardware_mismatch', 'bad_request']);
-    let bootstrapData = null;
-    let successfulBase = primaryBase;
-    let lastFailResponse = null;
-    let lastError = null;
+    // Fallback: if all interfaces were filtered out, accept internal/any non-zero mac
+    const finalMacs = macs.length > 0
+        ? macs
+        : Object.values(ifaces)
+            .flat()
+            .filter(i => i && i.mac && i.mac !== '00:00:00:00:00:00')
+            .map(i => i.mac.toLowerCase())
+            .sort();
 
-    for (const baseUrl of candidateBases) {
-        try {
-            const res = await fetch(`${baseUrl}/api/sync/bootstrap`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ slug, email, hardware_id: hwId }),
-                signal: AbortSignal.timeout(isDev ? 4000 : 14000),
-            });
-
-            const contentType = (res.headers.get('content-type') || '').toLowerCase();
-            const rawText = await res.text();
-            let data = null;
-            if (rawText && (contentType.includes('application/json') || rawText.trim().startsWith('{'))) {
-                try {
-                    data = JSON.parse(rawText);
-                } catch (_) {}
-            }
-
-            if (!data) {
-                throw new Error(`HTTP ${res.status} (non-JSON response from ${baseUrl})`);
-            }
-
-            if (!res.ok || !data.ok) {
-                if (HARD_FAIL_REASONS.has(data.reason)) {
-                    return { fail: { ok: false, reason: data.reason, message: data.message || `Server returned HTTP ${res.status}` } };
-                }
-                lastFailResponse = { ok: false, reason: data.reason || 'api_error', message: data.message || `Server returned HTTP ${res.status}` };
-                continue;
-            }
-
-            bootstrapData = data;
-            successfulBase = baseUrl;
-            break;
-        } catch (err) {
-            lastError = err;
-        }
-    }
-
-    if (!bootstrapData) {
-        if (lastFailResponse) return { fail: lastFailResponse };
-        const isTimeout = lastError?.name === 'TimeoutError' || lastError?.name === 'AbortError';
-        return {
-            fail: {
-                ok: false,
-                reason: isTimeout ? 'timeout' : 'network_error',
-                message: isTimeout
-                    ? 'Request timed out. Check your internet connection and try again.'
-                    : `Connection failed: ${lastError?.message || 'Server unreachable'}`,
-            },
-        };
-    }
-
-    return { bootstrapData, successfulBase };
+    return crypto.createHash('sha256').update((cpus[0]?.model || '') + finalMacs.join('-')).digest('hex');
 }
 
-ipcMain.handle("sync:cloud-bootstrap", async (_event, { slug, email, hardwareId }) => {
+function getStoredHardwareId(db, explicitHwId) {
+    if (explicitHwId) return explicitHwId;
+    try {
+        const hwRow = db.prepare("SELECT value FROM app_settings WHERE key = 'hardware_id'").get();
+        if (hwRow?.value) return hwRow.value;
+    } catch (_) {}
+    try {
+        return getHardwareFingerprint();
+    } catch (_) {}
+    return undefined;
+}
+
+ipcMain.handle("sync:cloud-bootstrap", async (_event, { slug, email, hardwareId, action, otpCode }) => {
     const isDev = !app.isPackaged || process.env.NODE_ENV !== 'production';
     const db = ensureDatabaseInitialized();
-
-    // Derive hardware_id from existing settings if not supplied
-    let hwId = hardwareId;
-    if (!hwId) {
-        try {
-            const hwRow = db.prepare("SELECT value FROM app_settings WHERE key = 'hardware_id'").get();
-            if (hwRow?.value) hwId = hwRow.value;
-        } catch (_) {}
-    }
+    const hwId = getStoredHardwareId(db, hardwareId);
 
     if (!slug || !email) {
         return { ok: false, reason: 'missing_fields', message: 'Slug and email are required.' };
     }
 
-    const bootstrapRes = await postBootstrapWithFallback({ slug, email, hwId, isDev });
+    const bootstrapRes = await postBootstrapWithFallback({ slug, email, hwId, isDev, action: action || 'verify', otpCode });
     if (bootstrapRes.fail) return bootstrapRes.fail;
     const bootstrapData = bootstrapRes.bootstrapData;
+    if (action === 'request_otp') return bootstrapData;
 
     // ── Persist license token ──────────────────────────────────────────
     try {
@@ -891,6 +853,7 @@ ipcMain.handle("sync:cloud-bootstrap", async (_event, { slug, email, hardwareId 
     persist('school_name',          bootstrapData.school?.name ?? '');
     persist('school_tier',          bootstrapData.school?.tier ?? '');
     persist('cloud_bootstrap_at',   String(Date.now()));
+    if (hwId) persist('hardware_id', hwId);
 
     // logo_url stored separately for identity panel rendering
     if (bootstrapData.school?.logo_url) persist('school_logo_url', bootstrapData.school.logo_url);
@@ -925,22 +888,34 @@ ipcMain.handle("sync:cloud-bootstrap", async (_event, { slug, email, hardwareId 
  *
  * Returns { ok, school, seeded: { classes, teachers, students }, message }
  */
-ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType }) => {
+ipcMain.handle('sync:cloud-connect-request-otp', async (_event, { slug, email }) => {
+    if (!slug || !email) {
+        return { ok: false, reason: 'missing_fields', message: 'Slug and admin email are required.' };
+    }
+    const isDev = !app.isPackaged || process.env.NODE_ENV !== 'production';
+    const db = ensureDatabaseInitialized();
+    const hwId = getStoredHardwareId(db);
+    const res = await postBootstrapWithFallback({ slug, email, hwId, isDev, action: 'request_otp' });
+    if (res.fail) return res.fail;
+    return res.bootstrapData;
+});
+
+ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType, otpCode }) => {
     if (!slug || !email || !pin) {
         return { ok: false, reason: 'missing_fields', message: 'Slug, email and PIN/Password are required.' };
     }
+    const cleanOtp = String(otpCode ?? '').replace(/\D/g, '').trim();
+    if (!/^\d{6}$/.test(cleanOtp)) {
+        return { ok: false, reason: 'otp_required', message: 'Please enter the 6-digit verification code sent to your admin email.' };
+    }
 
     const isDev = !app.isPackaged || process.env.NODE_ENV !== 'production';
-    const db = ensureDatabaseInitialized();
+    let db = ensureDatabaseInitialized();
 
-    // ── 1. Bootstrap ──────────────────────────────────────────────────────────
-    let hwId;
-    try {
-        const hwRow = db.prepare("SELECT value FROM app_settings WHERE key = 'hardware_id'").get();
-        if (hwRow?.value) hwId = hwRow.value;
-    } catch (_) {}
+    // ── 1. Bootstrap (OTP-verified) ───────────────────────────────────────────
+    const hwId = getStoredHardwareId(db);
 
-    const bootstrapRes = await postBootstrapWithFallback({ slug, email, hwId, isDev });
+    const bootstrapRes = await postBootstrapWithFallback({ slug, email, hwId, isDev, action: 'verify', otpCode: cleanOtp });
     if (bootstrapRes.fail) return bootstrapRes.fail;
     const { bootstrapData, successfulBase } = bootstrapRes;
 
@@ -957,17 +932,24 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
         refreshLicenseStatusFromDisk();
     } catch (_) {}
 
-    const upsertSetting = db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)");
-    const persist = (key, value) => { try { upsertSetting.run(key, String(value ?? '')); } catch (_) {} };
-    persist('nexus_sync_token',   bootstrapData.license_token);
-    persist('school_cloud_id',    bootstrapData.sync_meta?.school_cloud_id ?? '');
-    persist('portal_slug',        bootstrapData.sync_meta?.portal_slug ?? slug);
-    persist('school_slug',        bootstrapData.sync_meta?.portal_slug ?? slug);
-    persist('school_website_url', bootstrapData.sync_meta?.website_url ?? '');
-    persist('school_name',        bootstrapData.school?.name ?? '');
-    persist('school_tier',        bootstrapData.school?.tier ?? '');
-    persist('cloud_bootstrap_at', String(Date.now()));
-    if (bootstrapData.school?.logo_url) persist('school_logo_url', bootstrapData.school.logo_url);
+    const persistOnDb = (targetDb, key, value) => {
+        try {
+            targetDb.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)").run(key, String(value ?? ''));
+        } catch (_) {}
+    };
+    const persistConnectMetadata = (targetDb) => {
+        persistOnDb(targetDb, 'nexus_sync_token',   bootstrapData.license_token);
+        persistOnDb(targetDb, 'school_cloud_id',    bootstrapData.sync_meta?.school_cloud_id ?? '');
+        persistOnDb(targetDb, 'portal_slug',        bootstrapData.sync_meta?.portal_slug ?? slug);
+        persistOnDb(targetDb, 'school_slug',        bootstrapData.sync_meta?.portal_slug ?? slug);
+        persistOnDb(targetDb, 'school_website_url', bootstrapData.sync_meta?.website_url ?? '');
+        persistOnDb(targetDb, 'school_name',        bootstrapData.school?.name ?? '');
+        persistOnDb(targetDb, 'school_tier',        bootstrapData.school?.tier ?? '');
+        persistOnDb(targetDb, 'cloud_bootstrap_at', String(Date.now()));
+        if (hwId) persistOnDb(targetDb, 'hardware_id', hwId);
+        if (bootstrapData.school?.logo_url) persistOnDb(targetDb, 'school_logo_url', bootstrapData.school.logo_url);
+    };
+    persistConnectMetadata(db);
 
     const syncToken  = bootstrapData.license_token;
     const cloudId    = bootstrapData.sync_meta?.school_cloud_id ?? '';
@@ -986,8 +968,8 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
         'x-sync-token': syncToken,
     };
 
-    const fetchSyncJson = async (url, label, headers = syncHeaders, timeoutMs = 12000) => {
-        const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
+    const fetchSyncJson = async (url, label, headers = syncHeaders, timeoutMs = 15000) => {
+        const res = await cloudFetch(url, { headers }, { timeoutMs, maxAttempts: 2, label: `CloudConnect:${label}` });
         const contentType = (res.headers.get('content-type') || '').toLowerCase();
         const rawText = await res.text();
         let parsed = null;
@@ -1030,26 +1012,50 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
         };
     }
 
-    // ── 1b. Purge local placeholder data before cloud hydration ──────────────
-    // Factory-default classes/students/fees must be cleared so the cloud-specific
-    // hierarchy and roster land on a clean slate without contamination.
+    // ── 1a. Cloud Vault Full-DB Restore (Disaster Recovery / PC Migration) ───
+    // If the school has an encrypted Cloud Vault snapshot on nexus-api, restore the
+    // full historical SQLite database (fee_transactions, archived terms, CBT banks,
+    // audit logs) BEFORE merging incremental web updates on top.
+    let restoredFromVault = false;
     try {
-        db.transaction(() => {
-            db.exec(`
-                DELETE FROM student_fees;
-                DELETE FROM student_subjects;
-                DELETE FROM teacher_allocations;
-                DELETE FROM students;
-                DELETE FROM teachers;
-                DELETE FROM fee_structures;
-                DELETE FROM class_arms;
-                DELETE FROM class_configs;
-                DELETE FROM system_settings WHERE key = 'class_hierarchy';
-            `);
-        })();
-        console.log('[CloudConnect] 🧹 Purged local placeholder data before cloud hydration.');
-    } catch (purgeErr) {
-        console.warn('[CloudConnect] ⚠️ Pre-purge failed (non-fatal):', purgeErr.message);
+        const vaultRes = await pulseExporter.restoreDatabaseFromCloudVault({
+            db,
+            cloudId,
+            syncToken,
+            apiBase: successfulBase,
+        });
+        if (vaultRes?.restored && vaultRes.db) {
+            restoredFromVault = true;
+            db = vaultRes.db;
+            persistConnectMetadata(db);
+            console.log('[CloudConnect] 🛡️ Restored full historical SQLite snapshot from Cloud Vault.');
+        }
+    } catch (vaultErr) {
+        console.warn('[CloudConnect] ⚠️ Cloud Vault snapshot restore skipped (falling back to web hydration):', vaultErr.message);
+    }
+
+    // ── 1b. Purge local placeholder data before fresh cloud hydration ────────
+    // Skipped when a Cloud Vault snapshot was restored so historical financial
+    // ledgers, archived terms, and CBT banks remain intact.
+    if (!restoredFromVault) {
+        try {
+            db.transaction(() => {
+                db.exec(`
+                    DELETE FROM student_fees;
+                    DELETE FROM student_subjects;
+                    DELETE FROM teacher_allocations;
+                    DELETE FROM students;
+                    DELETE FROM teachers;
+                    DELETE FROM fee_structures;
+                    DELETE FROM class_arms;
+                    DELETE FROM class_configs;
+                    DELETE FROM system_settings WHERE key = 'class_hierarchy';
+                `);
+            })();
+            console.log('[CloudConnect] 🧹 Purged local placeholder data before cloud hydration.');
+        } catch (purgeErr) {
+            console.warn('[CloudConnect] ⚠️ Pre-purge failed (non-fatal):', purgeErr.message);
+        }
     }
 
     let seededClasses = 0, seededTeachers = 0, seededStudents = 0;
@@ -1147,6 +1153,9 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
         }
 
         const cloudStudents = stuData.students || [];
+        const resolvedPhotos = await mapWithConcurrency(cloudStudents, 5, (s) =>
+            downloadPhotoAsDataUri(s.photoUrl || s.photo || null, { label: 'CloudConnect:StudentPhoto' })
+        );
 
         const upsertStudent = db.prepare(`
             INSERT INTO students (id, name, class_name, class_arm, admission_no, photo)
@@ -1158,14 +1167,15 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
                 admission_no = excluded.admission_no,
                 photo = COALESCE(excluded.photo, students.photo)
         `);
-        for (const s of cloudStudents) {
+        for (let i = 0; i < cloudStudents.length; i++) {
+            const s = cloudStudents[i];
             upsertStudent.run(
                 s.studentId || s.id,
                 s.name,
                 s.className || '',
                 s.classArm || '',
                 s.admissionNo || '',
-                s.photoUrl || s.photo || null
+                resolvedPhotos[i] || s.photoUrl || s.photo || null
             );
             seededStudents++;
         }
@@ -1180,9 +1190,10 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
     let earlyCloudSession = null;
     let earlyCloudTerm = null;
     try {
-        const earlyBindRes = await fetch(
+        const earlyBindRes = await cloudFetch(
             `${websiteUrl}/api/sync/binding?school_cloud_id=${encodeURIComponent(cloudId)}&slug=${encodeURIComponent(portalSlug)}`,
-            { signal: AbortSignal.timeout(8000) }
+            {},
+            { timeoutMs: 8000, maxAttempts: 2, label: 'CloudConnect:EarlyBinding' }
         );
         const earlyBind = await earlyBindRes.json();
         if (earlyBind?.ok && earlyBind.isBound && earlyBind.academicSession) {
@@ -1199,9 +1210,10 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
     // ── 6b. Fee Structures ────────────────────────────────────────────────────
     let seededFees = 0;
     try {
-        const feeRes = await fetch(
+        const feeRes = await cloudFetch(
             `${websiteUrl}/api/sync/fees?school_cloud_id=${encodeURIComponent(cloudId)}&slug=${encodeURIComponent(portalSlug)}`,
-            { headers: syncHeaders, signal: AbortSignal.timeout(12000) }
+            { headers: syncHeaders },
+            { timeoutMs: 12000, maxAttempts: 2, label: 'CloudConnect:Fees' }
         );
         const feeData = await feeRes.json();
         const cloudFees = feeData.fees || [];
@@ -1220,41 +1232,43 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
         }
         console.log(`[CloudConnect] ✅ Seeded ${seededFees} fee structures.`);
 
-        // Auto-apply fee structures to all seeded students across ALL configured
-        // sessions/terms so the Financial Hub roster shows the correct total_billed
-        // regardless of which session/term the user selects in the dropdown.
-        try {
-            const allTerms = db.prepare('SELECT academic_session, term FROM school_term_config').all();
-            if (allTerms.length > 0) {
-                const allStudents = db.prepare('SELECT id, name, class_name, class_arm FROM students').all();
-                const upsertStudentFee = db.prepare(`
-                    INSERT INTO student_fees (student_id, academic_session, term, total_billed, total_paid, status)
-                    VALUES (?, ?, ?, ?, 0, 'unpaid')
-                    ON CONFLICT(student_id, academic_session, term) DO UPDATE SET
-                        total_billed = CASE WHEN student_fees.total_billed = 0 THEN excluded.total_billed ELSE student_fees.total_billed END
-                `);
-                let autoBilledCount = 0;
-                for (const termConfig of allTerms) {
-                    for (const st of allStudents) {
-                        const billed = feeCalculator.resolveBaseFeeTotal(
-                            db,
-                            st.class_name,
-                            st.class_arm,
-                            termConfig.term
-                        );
+        if (!restoredFromVault) {
+            // Auto-apply fee structures to all seeded students across ALL configured
+            // sessions/terms so the Financial Hub roster shows the correct total_billed
+            // regardless of which session/term the user selects in the dropdown.
+            try {
+                const allTerms = db.prepare('SELECT academic_session, term FROM school_term_config').all();
+                if (allTerms.length > 0) {
+                    const allStudents = db.prepare('SELECT id, name, class_name, class_arm FROM students').all();
+                    const upsertStudentFee = db.prepare(`
+                        INSERT INTO student_fees (student_id, academic_session, term, total_billed, total_paid, status)
+                        VALUES (?, ?, ?, ?, 0, 'unpaid')
+                        ON CONFLICT(student_id, academic_session, term) DO UPDATE SET
+                            total_billed = CASE WHEN student_fees.total_billed = 0 THEN excluded.total_billed ELSE student_fees.total_billed END
+                    `);
+                    let autoBilledCount = 0;
+                    for (const termConfig of allTerms) {
+                        for (const st of allStudents) {
+                            const billed = feeCalculator.resolveBaseFeeTotal(
+                                db,
+                                st.class_name,
+                                st.class_arm,
+                                termConfig.term
+                            );
 
-                        if (billed > 0) {
-                            upsertStudentFee.run(st.id, termConfig.academic_session, termConfig.term, billed);
-                            autoBilledCount++;
+                            if (billed > 0) {
+                                upsertStudentFee.run(st.id, termConfig.academic_session, termConfig.term, billed);
+                                autoBilledCount++;
+                            }
                         }
                     }
+                    if (autoBilledCount > 0) {
+                        console.log(`[CloudConnect] ✅ Auto-billed ${autoBilledCount} student×term rows from fee structures.`);
+                    }
                 }
-                if (autoBilledCount > 0) {
-                    console.log(`[CloudConnect] ✅ Auto-billed ${autoBilledCount} student×term rows from fee structures.`);
-                }
+            } catch (autoBillErr) {
+                console.warn('[CloudConnect] ⚠️ Auto-bill calculation failed (non-fatal):', autoBillErr.message);
             }
-        } catch (autoBillErr) {
-            console.warn('[CloudConnect] ⚠️ Auto-bill calculation failed (non-fatal):', autoBillErr.message);
         }
     } catch (err) {
         console.warn('[CloudConnect] ⚠️ Fee structures fetch failed:', err.message);
@@ -1306,9 +1320,10 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
     let bindData = null;
 
     try {
-        const bindRes = await fetch(
+        const bindRes = await cloudFetch(
             `${websiteUrl}/api/sync/binding?school_cloud_id=${encodeURIComponent(cloudId)}&slug=${encodeURIComponent(portalSlug)}`,
-            { signal: AbortSignal.timeout(8000) }
+            {},
+            { timeoutMs: 8000, maxAttempts: 2, label: 'CloudConnect:Binding' }
         );
         bindData = await bindRes.json();
         if (bindData?.ok && bindData.isBound) {
@@ -1364,7 +1379,7 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
     let logoBase64 = null;
     if (resolvedLogoUrl) {
         try {
-            const imgRes = await fetch(resolvedLogoUrl, { signal: AbortSignal.timeout(6000) });
+            const imgRes = await cloudFetch(resolvedLogoUrl, {}, { timeoutMs: 6000, maxAttempts: 2, label: 'CloudConnect:Logo' });
             if (imgRes.ok) {
                 const buf = Buffer.from(await imgRes.arrayBuffer());
                 const mime = imgRes.headers.get('content-type') || 'image/png';
@@ -1380,7 +1395,7 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
     let principalSignBase64 = null;
     if (bindData?.signatureUrl) {
         try {
-            const sigRes = await fetch(bindData.signatureUrl, { signal: AbortSignal.timeout(6000) });
+            const sigRes = await cloudFetch(bindData.signatureUrl, {}, { timeoutMs: 6000, maxAttempts: 2, label: 'CloudConnect:Signature' });
             if (sigRes.ok) {
                 const sigBuf = Buffer.from(await sigRes.arrayBuffer());
                 const sigMime = sigRes.headers.get('content-type') || 'image/png';
@@ -1450,23 +1465,72 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
         }
     } catch (_) {}
 
-    // ── 8. Mark cloud connected ───────────────────────────────────────────────
-    persist('cloud_connected_at', String(Date.now()));
+    // ── 7.6. Hydrate grades, attendance, domains, departments, and CBT banks ──
+    let seededGrades = 0;
+    let seededCbtBanks = 0;
+    let seededCbtQuestions = 0;
+    try {
+        const pullStats = syncWorker.reconcileStaffPullData(db, staffData);
+        if (pullStats?.ok) {
+            seededGrades = Number(pullStats.pulled?.grades || 0);
+            console.log(
+                `[CloudConnect] ✅ Reconciled staff pull data: grades=${seededGrades}, ` +
+                `ils=${pullStats.pulled?.ilsGrades || 0}, domains=${pullStats.pulled?.domains || 0}, ` +
+                `attendance=${pullStats.pulled?.attendance || 0}`
+            );
+        }
+    } catch (reconcileErr) {
+        console.warn('[CloudConnect] ⚠️ Grades/domains reconciliation failed (non-fatal):', reconcileErr.message);
+    }
+
+    try {
+        const cbtPull = await syncWorker.pullCbtBanksFromWebsite();
+        if (cbtPull?.ok) {
+            seededCbtBanks = Number(cbtPull.banksSeeded || 0);
+            seededCbtQuestions = Number(cbtPull.questionsSeeded || 0);
+            console.log(`[CloudConnect] ✅ Pulled CBT banks: banks=${seededCbtBanks}, questions=${seededCbtQuestions}`);
+        }
+    } catch (cbtErr) {
+        console.warn('[CloudConnect] ⚠️ CBT banks pull failed (non-fatal):', cbtErr.message);
+    }
+
+    // ── 8. Mark cloud connected & enable background Cloud Pulse + Cloud Vault ─
+    persistOnDb(db, 'cloud_connected_at', String(Date.now()));
+    persistOnDb(db, 'cloud_pulse_enabled', 'true');
+    try { syncWorker.startSyncSchedule(); } catch (_) {}
+    try {
+        pulseExporter.startCloudVaultSchedule();
+        if (!restoredFromVault) {
+            pulseExporter.runCloudVaultBackup().catch(() => {});
+        }
+    } catch (_) {}
 
     console.log(
-        `[CloudConnect] 🎉 "${resolvedSchoolName}" connected. ` +
-        `classes=${seededClasses}, teachers=${seededTeachers}, students=${seededStudents}, fees=${seededFees}`
+        `[CloudConnect] 🎉 "${resolvedSchoolName}" connected (restoredFromVault=${restoredFromVault}). ` +
+        `classes=${seededClasses}, teachers=${seededTeachers}, students=${seededStudents}, ` +
+        `fees=${seededFees}, grades=${seededGrades}, cbtBanks=${seededCbtBanks}`
     );
 
     return {
         ok: true,
+        restoredFromVault,
         school: {
             ...bootstrapData.school,
             name: resolvedSchoolName,
             logo_url: resolvedLogoUrl,
         },
-        seeded: { classes: seededClasses, teachers: seededTeachers, students: seededStudents, fees: seededFees },
-        message: `Connected to ${resolvedSchoolName}. Local database seeded successfully.`,
+        seeded: {
+            classes: seededClasses,
+            teachers: seededTeachers,
+            students: seededStudents,
+            fees: seededFees,
+            grades: seededGrades,
+            cbtBanks: seededCbtBanks,
+            cbtQuestions: seededCbtQuestions,
+        },
+        message: restoredFromVault
+            ? `Connected to ${resolvedSchoolName} and restored full database snapshot from Cloud Vault.`
+            : `Connected to ${resolvedSchoolName}. Local database seeded successfully.`,
     };
 });
 
@@ -2102,6 +2166,58 @@ ipcMain.handle('auth:get-audit-logs', () => {
         ORDER BY a.timestamp DESC 
         LIMIT 100
     `).all();
+});
+
+ipcMain.handle('grades:get-audit-logs', (_event, opts = {}) => {
+    try {
+        const db = database.getDb();
+        const { channel, action, teacher_id, subject, student, limit } = opts || {};
+        const cap = Math.min(500, Math.max(10, parseInt(limit || '200', 10) || 200));
+        const where = [];
+        const params = [];
+        if (channel && database.VALID_GRADE_CHANNELS?.has(String(channel))) {
+            where.push('g.channel = ?');
+            params.push(String(channel));
+        }
+        if (action && ['insert', 'update', 'delete'].includes(String(action))) {
+            where.push('g.action = ?');
+            params.push(String(action));
+        }
+        if (teacher_id) {
+            where.push('LOWER(g.actor_teacher_id) LIKE ?');
+            params.push(`%${String(teacher_id).toLowerCase()}%`);
+        }
+        if (subject) {
+            where.push('LOWER(g.subject) LIKE ?');
+            params.push(`%${String(subject).toLowerCase()}%`);
+        }
+        if (student) {
+            where.push('(LOWER(g.student_id) LIKE ? OR LOWER(COALESCE(g.student_name, s.name, \'\')) LIKE ?)');
+            const q = `%${String(student).toLowerCase()}%`;
+            params.push(q, q);
+        }
+        const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+        const logs = db.prepare(`
+            SELECT
+                g.id, g.student_id,
+                COALESCE(g.student_name, s.name) AS student_name,
+                COALESCE(g.class_name, TRIM(s.class_name || ' ' || COALESCE(s.class_arm, ''))) AS class_name,
+                g.subject, g.assessment, g.academic_session, g.term,
+                g.previous_score, g.new_score, g.previous_breakdown, g.new_breakdown,
+                g.action, g.actor_teacher_id,
+                COALESCE(g.actor_name, t.name) AS actor_name,
+                g.channel, g.ip_address, g.created_at
+            FROM grade_audit_logs g
+            LEFT JOIN students s ON s.id = g.student_id
+            LEFT JOIN teachers t ON t.id = g.actor_teacher_id
+            ${clause}
+            ORDER BY g.id DESC
+            LIMIT ?
+        `).all(...params, cap);
+        return { ok: true, logs };
+    } catch (err) {
+        return { ok: false, error: err.message, logs: [] };
+    }
 });
 
 // auth:unlock — fired by lock.html after PIN accepted. Loads the main app.
@@ -3936,6 +4052,11 @@ ipcMain.handle("pulse:get-cloud-status", () => {
 
 ipcMain.on("pulse:trigger-sync", () => {
     pulseExporter.syncToDrive();
+    pulseExporter.runCloudVaultBackup({ force: true }).catch(() => {});
+});
+
+ipcMain.handle("pulse:cloud-vault-backup-now", async () => {
+    return await pulseExporter.runCloudVaultBackup({ force: true });
 });
 
 ipcMain.handle("get-identity", () => {
@@ -4525,7 +4646,7 @@ ipcMain.handle("insert-score", async (event, { studentId, subject, componentKey,
     db.transaction(() => {
       // 1. Fetch existing record to load current breakdown
       const existing = db.prepare(`
-        SELECT breakdown FROM student_records 
+        SELECT score, breakdown FROM student_records 
         WHERE student_id = ? AND academic_session = ? AND term = ? AND subject = ?
       `).get(studentId, academic_session, term, cleanSubject);
 
@@ -4535,6 +4656,8 @@ ipcMain.handle("insert-score", async (event, { studentId, subject, componentKey,
           breakdown = JSON.parse(existing.breakdown) || {};
         } catch (_) {}
       }
+      const prevBreakdownStr = JSON.stringify(breakdown);
+      const prevScore = existing ? existing.score : null;
 
       // Immutability Guard: If term is closed, only allow entry if component was previously unset/null
       if (isTermClosed) {
@@ -4551,6 +4674,9 @@ ipcMain.handle("insert-score", async (event, { studentId, subject, componentKey,
       // 3. Recalculate total score
       const totalRaw = Object.values(breakdown).reduce((sum, v) => sum + (Number(v) || 0), 0);
       const total = Math.round(totalRaw * 100) / 100;
+      const actorId = currentAdminSession?.username ? `ADMIN:${currentAdminSession.username}` : 'DESKTOP_ADMIN';
+      const actorName = currentAdminSession?.username || 'Desktop Admin';
+      const nextBdStr = JSON.stringify(breakdown);
 
       // 4. Delete existing and insert new consolidated row
       db.prepare(`
@@ -4559,9 +4685,25 @@ ipcMain.handle("insert-score", async (event, { studentId, subject, componentKey,
       `).run(studentId, academic_session, term, cleanSubject);
 
       db.prepare(`
-        INSERT INTO student_records (student_id, academic_session, term, subject, assessment, score, breakdown)
-        VALUES (?, ?, ?, ?, 'FULL', ?, ?)
-      `).run(studentId, academic_session, term, cleanSubject, total, JSON.stringify(breakdown));
+        INSERT INTO student_records (student_id, academic_session, term, subject, assessment, score, breakdown, teacher_id)
+        VALUES (?, ?, ?, ?, 'FULL', ?, ?, ?)
+      `).run(studentId, academic_session, term, cleanSubject, total, nextBdStr, actorId);
+
+      database.recordGradeAudit(db, {
+        studentId,
+        subject: cleanSubject,
+        assessment: 'FULL',
+        academicSession: academic_session,
+        term,
+        previousScore: prevScore,
+        newScore: total,
+        previousBreakdown: prevBreakdownStr,
+        newBreakdown: nextBdStr,
+        action: existing ? 'update' : 'insert',
+        actorTeacherId: actorId,
+        actorName,
+        channel: 'desktop_app',
+      });
     })();
 
     return { success: true };
@@ -5342,7 +5484,7 @@ ipcMain.handle("get-all-students", (event, { limit = 15, offset = 0, search = ""
 
     if (true) {
       const activeTerm = db.prepare("SELECT academic_session, term FROM school_term_config WHERE id = 1").get();
-      const session = (activeTerm?.academic_session || '2025/2026').replace(/'/g, "''");
+      const session = (activeTerm?.academic_session || '2026/2027').replace(/'/g, "''");
       const term = (activeTerm?.term || 'First Term').replace(/'/g, "''");
 
       selectSql = `
@@ -5575,7 +5717,7 @@ function ensureIlsSchema(db) {
         academic_session TEXT    NOT NULL,
         term             TEXT    NOT NULL,
         subject          TEXT    NOT NULL,
-        pack_number      INTEGER NOT NULL CHECK(pack_number BETWEEN 1 AND 25),
+        pack_number      INTEGER NOT NULL,
         score            REAL    NOT NULL DEFAULT 0,
         passed           INTEGER NOT NULL DEFAULT 0,
         created_at       TEXT    DEFAULT (datetime('now')),
@@ -5882,19 +6024,33 @@ ipcMain.handle('ils:insert-pac-score', (event, { studentId, subject, packNumber,
 
     ensureTermCalendarSchema(db);
     const calRow = db.prepare("SELECT is_closed FROM term_calendars WHERE academic_session = ? AND term = ?").get(academic_session, term);
-    if (calRow && calRow.is_closed === 1) {
-      const existing = db.prepare("SELECT id FROM ils_records WHERE student_id = ? AND academic_session = ? AND term = ? AND subject = ? AND pack_number = ?").get(studentId, academic_session, term, subject.trim(), packNum);
-      if (existing) {
-        return { ok: false, error: `PAC_IMMUTABLE: Pack ${packNum} score has already been recorded for closed term (${term} ${academic_session}).` };
-      }
+    const prevIls = db.prepare("SELECT id, score FROM ils_records WHERE student_id = ? AND academic_session = ? AND term = ? AND subject = ? AND pack_number = ?").get(studentId, academic_session, term, subject.trim(), packNum);
+    if (calRow && calRow.is_closed === 1 && prevIls) {
+      return { ok: false, error: `PAC_IMMUTABLE: Pack ${packNum} score has already been recorded for closed term (${term} ${academic_session}).` };
     }
 
+    const actorId = currentAdminSession?.username ? `ADMIN:${currentAdminSession.username}` : 'DESKTOP_ADMIN';
+    const actorName = currentAdminSession?.username || 'Desktop Admin';
     db.prepare(`
-      INSERT INTO ils_records (student_id, academic_session, term, subject, pack_number, score, passed)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO ils_records (student_id, academic_session, term, subject, pack_number, score, passed, teacher_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(student_id, academic_session, term, subject, pack_number)
-      DO UPDATE SET score = excluded.score, passed = excluded.passed
-    `).run(studentId, academic_session, term, subject.trim(), packNum, scoreNum, passed);
+      DO UPDATE SET score = excluded.score, passed = excluded.passed, teacher_id = excluded.teacher_id
+    `).run(studentId, academic_session, term, subject.trim(), packNum, scoreNum, passed, actorId);
+
+    database.recordGradeAudit(db, {
+      studentId,
+      subject: subject.trim(),
+      assessment: `PAC ${packNum}`,
+      academicSession: academic_session,
+      term,
+      previousScore: prevIls ? prevIls.score : null,
+      newScore: scoreNum,
+      action: prevIls ? 'update' : 'insert',
+      actorTeacherId: actorId,
+      actorName,
+      channel: 'desktop_app',
+    });
 
     return { ok: true, passed: passed === 1 };
   } catch (err) {
@@ -8139,14 +8295,22 @@ ipcMain.handle("query-results", (event, { scope, session, term, class_name, subj
       } catch (_) { return null; }
     })();
 
-    // Phase 10: Pre-load ILS curriculum types for all class names in this result set
+    // Phase 10: Pre-load ILS curriculum types for all class/arm pairs in this result set
     // so ILS students get il_subjects attached and are never filtered out as "ungraded".
     const ilsClassTypeMap = {};
+    const ilsArmTypeMap = {};
     try {
       ensureIlsSchema(db);
       db.prepare("SELECT hierarchy_class, curriculum_type, pac_count FROM class_configs").all()
         .forEach(r => {
           ilsClassTypeMap[r.hierarchy_class] = {
+            type: r.curriculum_type || 'STANDARD_NIGERIAN',
+            pacCount: r.pac_count || 12
+          };
+        });
+      db.prepare("SELECT hierarchy_class, arm, curriculum_type, pac_count FROM class_arm_configs").all()
+        .forEach(r => {
+          ilsArmTypeMap[`${r.hierarchy_class}::${r.arm}`] = {
             type: r.curriculum_type || 'STANDARD_NIGERIAN',
             pacCount: r.pac_count || 12
           };
@@ -8272,7 +8436,12 @@ ipcMain.handle("query-results", (event, { scope, session, term, class_name, subj
       const stuFullClass = (stu.class_arm && !stu.class_name.includes(stu.class_arm))
         ? `${stu.class_name} ${stu.class_arm}` : stu.class_name;
       const stuBaseClass = stu.class_name;
-      const classInfo = ilsClassTypeMap[stuFullClass] || ilsClassTypeMap[stuBaseClass] || { type: 'STANDARD_NIGERIAN', pacCount: 12 };
+      const armLookupKey = stu.class_arm ? `${stuBaseClass}::${stu.class_arm}` : '';
+      const classInfo = (armLookupKey && ilsArmTypeMap[armLookupKey])
+        || (typeof database.getEffectiveCurriculum === 'function' ? database.getEffectiveCurriculum(stu.class_name, stu.class_arm) : null)
+        || ilsClassTypeMap[stuFullClass]
+        || ilsClassTypeMap[stuBaseClass]
+        || { type: 'STANDARD_NIGERIAN', pacCount: 12 };
       const stuCurriculumType = typeof classInfo === 'object' ? classInfo.type : classInfo;
       const stuPacCount = typeof classInfo === 'object' ? classInfo.pacCount : 12;
 
@@ -8403,7 +8572,7 @@ ipcMain.handle("save-student-grades", (event, { student_id, grades, academic_ses
     // existing rows for this student/subject/session/term and insert one clean
     // consolidated row (assessment = 'FULL') that carries the full breakdown JSON.
     const getExisting = db.prepare(`
-      SELECT breakdown FROM student_records
+      SELECT score, breakdown FROM student_records
       WHERE student_id = ? AND academic_session = ? AND term = ? AND subject = ?
     `);
 
@@ -8414,9 +8583,12 @@ ipcMain.handle("save-student-grades", (event, { student_id, grades, academic_ses
 
     const insertRow = db.prepare(`
       INSERT INTO student_records
-        (student_id, academic_session, term, subject, assessment, score, breakdown)
-      VALUES (?, ?, ?, ?, 'FULL', ?, ?)
+        (student_id, academic_session, term, subject, assessment, score, breakdown, teacher_id)
+      VALUES (?, ?, ?, ?, 'FULL', ?, ?, ?)
     `);
+
+    const actorId = currentAdminSession?.username ? `ADMIN:${currentAdminSession.username}` : 'DESKTOP_ADMIN';
+    const actorName = currentAdminSession?.username || 'Desktop Admin';
 
     const saveAll = db.transaction((items) => {
       for (const item of items) {
@@ -8424,13 +8596,10 @@ ipcMain.handle("save-student-grades", (event, { student_id, grades, academic_ses
         const cleanSubj = item.subject.trim();
         const rawBd = item.breakdown || {};
         
-        // Immutability Guard: If term is closed, verify no previously recorded component is being modified
+        const exRow = getExisting.get(student_id, academic_session, term, cleanSubj);
         let existingBd = {};
-        if (isTermClosed) {
-          const exRow = getExisting.get(student_id, academic_session, term, cleanSubj);
-          if (exRow && exRow.breakdown) {
-            try { existingBd = JSON.parse(exRow.breakdown) || {}; } catch (_) {}
-          }
+        if (exRow && exRow.breakdown) {
+          try { existingBd = JSON.parse(exRow.breakdown) || {}; } catch (_) {}
         }
 
         const bd = {};
@@ -8451,8 +8620,24 @@ ipcMain.handle("save-student-grades", (event, { student_id, grades, academic_ses
           ? Object.values(bd).reduce((sum, v) => sum + (Number(v) || 0), 0)
           : (Number(item.score) || 0);
         const total = Math.round(totalRaw * 100) / 100;
+        const nextBdStr = JSON.stringify(bd);
         deleteRow.run(student_id, academic_session, term, cleanSubj);
-        insertRow.run(student_id, academic_session, term, cleanSubj, total, JSON.stringify(bd));
+        insertRow.run(student_id, academic_session, term, cleanSubj, total, nextBdStr, actorId);
+        database.recordGradeAudit(db, {
+          studentId: student_id,
+          subject: cleanSubj,
+          assessment: 'FULL',
+          academicSession: academic_session,
+          term,
+          previousScore: exRow ? exRow.score : null,
+          newScore: total,
+          previousBreakdown: exRow ? (exRow.breakdown || '{}') : null,
+          newBreakdown: nextBdStr,
+          action: exRow ? 'update' : 'insert',
+          actorTeacherId: actorId,
+          actorName,
+          channel: 'desktop_app',
+        });
       }
     });
 
@@ -9266,12 +9451,19 @@ ipcMain.handle("generate-reports", async (event, payload) => {
                     try { db.exec("ALTER TABLE class_configs ADD COLUMN curriculum_type TEXT DEFAULT 'STANDARD_NIGERIAN'"); } catch (_) {}
                     try { db.exec("ALTER TABLE class_configs ADD COLUMN pac_count INTEGER DEFAULT 12"); } catch (_) {}
                     try { db.exec("ALTER TABLE class_configs ADD COLUMN pac_labels TEXT DEFAULT NULL"); } catch (_) {}
-                    const baseClassName = cn.split(' ').slice(0, -1).join(' ') || cn; // strip arm suffix
-                    const ctRow = db.prepare("SELECT curriculum_type, pac_count, pac_labels FROM class_configs WHERE hierarchy_class = ? OR hierarchy_class = ?")
-                                    .get(cn, baseClassName);
-                    classType = ctRow?.curriculum_type || 'STANDARD_NIGERIAN';
-                    classPacCount = ctRow?.pac_count || 12;
-                    try { if (ctRow?.pac_labels) classPacLabels = JSON.parse(ctRow.pac_labels); } catch (_) {}
+                    if (typeof database.getEffectiveCurriculum === 'function') {
+                      const eff = database.getEffectiveCurriculum(cn, groupStudents[0]?.class_arm || null);
+                      classType = eff?.type || 'STANDARD_NIGERIAN';
+                      classPacCount = eff?.pacCount || 12;
+                      classPacLabels = Array.isArray(eff?.pacLabels) && eff.pacLabels.length > 0 ? eff.pacLabels : null;
+                    } else {
+                      const baseClassName = cn.split(' ').slice(0, -1).join(' ') || cn; // strip arm suffix
+                      const ctRow = db.prepare("SELECT curriculum_type, pac_count, pac_labels FROM class_configs WHERE hierarchy_class = ? OR hierarchy_class = ?")
+                                      .get(cn, baseClassName);
+                      classType = ctRow?.curriculum_type || 'STANDARD_NIGERIAN';
+                      classPacCount = ctRow?.pac_count || 12;
+                      try { if (ctRow?.pac_labels) classPacLabels = JSON.parse(ctRow.pac_labels); } catch (_) {}
+                    }
                 } catch (_) {}
 
                 if (classType === 'ILS') {
@@ -10134,6 +10326,7 @@ function createWindow() {
   // Must be registered before startSyncSchedule() fires the first cycle.
   syncWorker.registerPaymentSettledHandler(processSuccessfulPayment);
   syncWorker.startSyncSchedule();
+  pulseExporter.startCloudVaultSchedule();
 
   // Pull cloud website binding once on load if not yet configured
   syncWorker.pullWebsiteBinding(false).catch((e) => {
@@ -10918,29 +11111,6 @@ function createWindow() {
   });
   // ── Phase 4: License Enforcement Engine & Security Lock ────────────
   // licenseStatus already initialized at module scope (line 43)
-
-  function getHardwareFingerprint() {
-    const cpus = os.cpus();
-    const isVirtualName = name => /^(utun|tun|tap|veth|docker|br-|bridge|vbox|vmnet|e1000g|awdl|llw|p2p)/i.test(name);
-    const ifaces = os.networkInterfaces();
-    const macs = Object.entries(ifaces)
-      .filter(([name]) => !isVirtualName(name))
-      .flatMap(([, list]) => list || [])
-      .filter(i => i && !i.internal && i.mac && i.mac !== '00:00:00:00:00:00')
-      .map(i => i.mac.toLowerCase())
-      .sort();
-
-    // Fallback: if all interfaces were filtered out, accept internal/any non-zero mac
-    const finalMacs = macs.length > 0
-      ? macs
-      : Object.values(ifaces)
-          .flat()
-          .filter(i => i && i.mac && i.mac !== '00:00:00:00:00:00')
-          .map(i => i.mac.toLowerCase())
-          .sort();
-
-    return crypto.createHash('sha256').update((cpus[0]?.model || "") + finalMacs.join('-')).digest('hex');
-  }
 
   const hardwareId = getHardwareFingerprint();
   console.log(`[Security] Derived Motherboard Fingerprint: ${hardwareId.substring(0, 8)}...`);
@@ -12392,7 +12562,7 @@ if (app) {
         const { termStructure, hierarchy } = getRolloverConfig(db);
         const termRow = db.prepare("SELECT term, academic_session FROM school_term_config WHERE id=1").get();
         const currentTerm = termRow?.term || termStructure.terms[0];
-        const currentSession = termRow?.academic_session || '2025/2026';
+        const currentSession = termRow?.academic_session || '2026/2027';
         const termIdx = termStructure.terms.indexOf(currentTerm);
         const isLastTerm = termIdx >= 0 && termIdx === termStructure.terms.length - 1;
         const nextTerm = (!isLastTerm && termIdx >= 0) ? termStructure.terms[termIdx + 1] : null;
@@ -12428,7 +12598,7 @@ if (app) {
         const { termStructure, hierarchy } = getRolloverConfig(db);
         const termRow = db.prepare("SELECT term, academic_session FROM school_term_config WHERE id=1").get();
         const currentTerm = termRow?.term || termStructure.terms[0];
-        const currentSession = termRow?.academic_session || '2025/2026';
+        const currentSession = termRow?.academic_session || '2026/2027';
         const termIdx = termStructure.terms.indexOf(currentTerm);
         const isLastTerm = termIdx >= 0 && termIdx === termStructure.terms.length - 1;
 
@@ -12500,7 +12670,7 @@ if (app) {
         const db = database.getDb();
         const { hierarchy } = getRolloverConfig(db);
         const termRow = db.prepare("SELECT academic_session FROM school_term_config WHERE id=1").get();
-        const currentSession = termRow?.academic_session || '2025/2026';
+        const currentSession = termRow?.academic_session || '2026/2027';
 
         const rolloverTx = db.transaction(() => {
           let query = "SELECT id, name, class, class_arm, enrollment_status, session_history FROM students WHERE enrollment_status='active' AND class=?";
@@ -12535,7 +12705,7 @@ if (app) {
         const db = database.getDb();
         const { hierarchy } = getRolloverConfig(db);
         const termRow = db.prepare("SELECT academic_session FROM school_term_config WHERE id=1").get();
-        const currentSession = termRow?.academic_session || '2025/2026';
+        const currentSession = termRow?.academic_session || '2026/2027';
 
         // ── Gap 3 fix: pre-flight validation — verify all IDs exist BEFORE opening
         // the transaction so the admin sees a clear error instead of a silent skip.
@@ -12581,7 +12751,7 @@ if (app) {
         const db = database.getDb();
         const { hierarchy } = getRolloverConfig(db);
         const termRow = db.prepare("SELECT academic_session FROM school_term_config WHERE id=1").get();
-        const currentSession = termRow?.academic_session || '2025/2026';
+        const currentSession = termRow?.academic_session || '2026/2027';
 
         const student = db.prepare("SELECT id, name, class_name, class_arm, enrollment_status, session_history FROM students WHERE id=?").get(studentId);
         if (!student) return { ok: false, error: 'Student not found' };

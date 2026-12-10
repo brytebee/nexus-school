@@ -647,7 +647,7 @@ module.exports = function registerCBTHandlers(database) {
                 const col = key === 'current_academic_session' ? 'academic_session' : 'term';
                 const exists = db.prepare("SELECT COUNT(*) as c FROM school_term_config WHERE id = 1").get()?.c || 0;
                 if (exists === 0) {
-                    db.prepare("INSERT OR IGNORE INTO school_term_config (id, academic_session, term) VALUES (1, '2025/2026', 'First Term')").run();
+                    db.prepare("INSERT OR IGNORE INTO school_term_config (id, academic_session, term) VALUES (1, '2026/2027', 'First Term')").run();
                 }
                 db.prepare(`UPDATE school_term_config SET ${col} = ? WHERE id = 1`).run(String(value));
             } catch (err) {

@@ -6,7 +6,7 @@ interface CloudConnectScreenProps {
   onBack: () => void;
 }
 
-type Step = 'form' | 'loading' | 'success' | 'error';
+type Step = 'form' | 'otp' | 'loading' | 'success' | 'error';
 type AuthType = 'pin' | 'password';
 
 export function CloudConnectScreen({ onBack }: CloudConnectScreenProps) {
@@ -19,6 +19,12 @@ export function CloudConnectScreen({ onBack }: CloudConnectScreenProps) {
   const [pin, setPin]               = useState('');
   const [pinConfirm, setPinConfirm] = useState('');
   const [secretVisible, setSecretVisible] = useState(false);
+
+  // OTP Verification
+  const [otpCode, setOtpCode]       = useState('');
+  const [otpSending, setOtpSending] = useState(false);
+  const [otpSchoolName, setOtpSchoolName] = useState('');
+  const [inlineError, setInlineError] = useState('');
 
   // Feedback
   const [errorMsg, setErrorMsg]     = useState('');
@@ -34,13 +40,40 @@ export function CloudConnectScreen({ onBack }: CloudConnectScreenProps) {
     email.trim().length > 0 &&
     isPinValid &&
     pin === pinConfirm;
+  const canVerifyOtp = /^\d{6}$/.test(otpCode.trim());
 
-  // ── Submit ─────────────────────────────────────────────────────────────────
-  const handleConnect = async () => {
-    if (!canSubmit) return;
+  // ── Step 1: Request 6-digit Email OTP ──────────────────────────────────────
+  const handleRequestOtp = async () => {
+    if (!canSubmit || otpSending) return;
+    setInlineError('');
     setErrorMsg('');
+    setOtpSending(true);
+    try {
+      const result = await api.invoke('sync:cloud-connect-request-otp', {
+        slug: slug.trim().toLowerCase(),
+        email: email.trim().toLowerCase(),
+      });
+      if (!result?.ok) {
+        setInlineError(result?.message || 'Could not send verification code. Please check your slug and email.');
+        return;
+      }
+      setOtpSchoolName(result.school_name || '');
+      setOtpCode('');
+      setStep('otp');
+    } catch (err: any) {
+      setInlineError(err?.message || 'Failed to request verification code.');
+    } finally {
+      setOtpSending(false);
+    }
+  };
+
+  // ── Step 2: Verify OTP & Connect ───────────────────────────────────────────
+  const handleConnect = async () => {
+    if (!canSubmit || !canVerifyOtp) return;
+    setErrorMsg('');
+    setInlineError('');
     setStep('loading');
-    setLoadingLabel('Connecting to cloud…');
+    setLoadingLabel('Verifying code & connecting…');
 
     try {
       setTimeout(() => setLoadingLabel('Seeding local database…'), 2500);
@@ -50,9 +83,15 @@ export function CloudConnectScreen({ onBack }: CloudConnectScreenProps) {
         email: email.trim().toLowerCase(),
         pin: pin.trim(),
         authType,
+        otpCode: otpCode.trim(),
       });
 
       if (!result?.ok) {
+        if (result?.reason === 'invalid_otp' || result?.reason === 'otp_required') {
+          setInlineError(result?.message || 'Invalid or expired verification code.');
+          setStep('otp');
+          return;
+        }
         setErrorMsg(result?.message || 'Connection failed. Please check your details and try again.');
         setStep('error');
         return;
@@ -209,6 +248,135 @@ export function CloudConnectScreen({ onBack }: CloudConnectScreenProps) {
         >
           ← Back
         </button>
+      </div>
+    </div>
+  );
+
+  // ── OTP Verification Step ──────────────────────────────────────────────────
+  if (step === 'otp') return wrap(
+    <div style={{ width: '100%', maxWidth: '430px', zIndex: 1, padding: '4px 6px' }}>
+      <div style={{ textAlign: 'center', marginBottom: '22px' }}>
+        <div style={{ fontSize: '38px', marginBottom: '10px' }}>🔐</div>
+        <h1 style={{ fontSize: '21px', fontWeight: 800, margin: '0 0 6px' }}>
+          Verify School Email
+        </h1>
+        <p style={{ fontSize: '12px', color: 'rgba(255,255,255,0.5)', margin: 0, lineHeight: '1.5' }}>
+          Enter the 6-digit code sent to <strong style={{ color: '#00e5a0' }}>{email.trim().toLowerCase()}</strong>
+          {otpSchoolName ? ` for ${otpSchoolName}` : ''}.
+        </p>
+      </div>
+
+      <div style={{
+        background: 'rgba(0,180,80,0.06)',
+        border: '1px solid rgba(0,200,100,0.20)',
+        borderRadius: '18px',
+        padding: '22px 24px 20px',
+      }}>
+        <label style={{
+          fontSize: '11px', fontWeight: 600, color: 'rgba(255,255,255,0.45)',
+          letterSpacing: '0.07em', textTransform: 'uppercase', marginBottom: '8px', display: 'block',
+        }}>
+          6-Digit Verification Code
+        </label>
+        <input
+          type="text"
+          inputMode="numeric"
+          maxLength={6}
+          value={otpCode}
+          onChange={e => {
+            setInlineError('');
+            setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+          }}
+          placeholder="000000"
+          autoFocus
+          style={{
+            width: '100%',
+            background: 'rgba(255,255,255,0.05)',
+            border: '1px solid rgba(0,229,160,0.35)',
+            borderRadius: '10px',
+            padding: '12px 14px',
+            fontSize: '24px',
+            fontWeight: 700,
+            letterSpacing: '10px',
+            textAlign: 'center',
+            color: '#fff',
+            outline: 'none',
+            boxSizing: 'border-box',
+          }}
+        />
+        {inlineError && (
+          <div style={{
+            marginTop: '12px',
+            background: 'rgba(255,82,82,0.10)',
+            border: '1px solid rgba(255,82,82,0.30)',
+            borderRadius: '10px',
+            padding: '10px 12px',
+            fontSize: '12px',
+            color: '#ff8a80',
+          }}>
+            {inlineError}
+          </div>
+        )}
+      </div>
+
+      <div style={{ marginTop: '16px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+        <button
+          onClick={handleConnect}
+          disabled={!canVerifyOtp}
+          style={{
+            width: '100%',
+            background: canVerifyOtp
+              ? 'linear-gradient(135deg, #00c864 0%, #00e5a0 100%)'
+              : 'rgba(255,255,255,0.08)',
+            border: 'none',
+            borderRadius: '12px',
+            padding: '13px',
+            fontSize: '14px',
+            fontWeight: 700,
+            color: canVerifyOtp ? '#050814' : 'rgba(255,255,255,0.3)',
+            cursor: canVerifyOtp ? 'pointer' : 'not-allowed',
+          }}
+        >
+          Verify &amp; Connect →
+        </button>
+
+        <div style={{ display: 'flex', gap: '8px' }}>
+          <button
+            type="button"
+            disabled={otpSending}
+            onClick={handleRequestOtp}
+            style={{
+              flex: 1,
+              background: 'rgba(255,255,255,0.04)',
+              border: '1px solid rgba(255,255,255,0.12)',
+              borderRadius: '12px',
+              padding: '11px',
+              fontSize: '12px',
+              fontWeight: 600,
+              color: 'rgba(255,255,255,0.7)',
+              cursor: otpSending ? 'wait' : 'pointer',
+            }}
+          >
+            {otpSending ? 'Sending…' : 'Resend Code'}
+          </button>
+          <button
+            type="button"
+            onClick={() => { setInlineError(''); setOtpCode(''); setStep('form'); }}
+            style={{
+              flex: 1,
+              background: 'transparent',
+              border: '1px solid rgba(255,255,255,0.12)',
+              borderRadius: '12px',
+              padding: '11px',
+              fontSize: '12px',
+              fontWeight: 500,
+              color: 'rgba(255,255,255,0.45)',
+              cursor: 'pointer',
+            }}
+          >
+            ← Edit Details
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -450,13 +618,26 @@ export function CloudConnectScreen({ onBack }: CloudConnectScreenProps) {
       </div>
 
       {/* Actions */}
+      {inlineError && (
+        <div style={{
+          marginTop: '12px',
+          background: 'rgba(255,82,82,0.10)',
+          border: '1px solid rgba(255,82,82,0.30)',
+          borderRadius: '10px',
+          padding: '10px 14px',
+          fontSize: '12px',
+          color: '#ff8a80',
+        }}>
+          {inlineError}
+        </div>
+      )}
       <div style={{ marginTop: '16px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
         <button
-          onClick={handleConnect}
-          disabled={!canSubmit}
+          onClick={handleRequestOtp}
+          disabled={!canSubmit || otpSending}
           style={{
             width: '100%',
-            background: canSubmit
+            background: (canSubmit && !otpSending)
               ? 'linear-gradient(135deg, #00c864 0%, #00e5a0 100%)'
               : 'rgba(255,255,255,0.08)',
             border: 'none',
@@ -464,14 +645,14 @@ export function CloudConnectScreen({ onBack }: CloudConnectScreenProps) {
             padding: '13px',
             fontSize: '14px',
             fontWeight: 700,
-            color: canSubmit ? '#050814' : 'rgba(255,255,255,0.3)',
-            cursor: canSubmit ? 'pointer' : 'not-allowed',
+            color: (canSubmit && !otpSending) ? '#050814' : 'rgba(255,255,255,0.3)',
+            cursor: (canSubmit && !otpSending) ? 'pointer' : 'not-allowed',
             transition: 'all 0.2s',
           }}
-          onMouseEnter={e => { if (canSubmit) (e.currentTarget as HTMLButtonElement).style.opacity = '0.9'; }}
+          onMouseEnter={e => { if (canSubmit && !otpSending) (e.currentTarget as HTMLButtonElement).style.opacity = '0.9'; }}
           onMouseLeave={e => { (e.currentTarget as HTMLButtonElement).style.opacity = '1'; }}
         >
-          Connect &amp; Set Up →
+          {otpSending ? 'Sending Verification Code…' : 'Send Verification Code →'}
         </button>
 
         <button

@@ -23,7 +23,7 @@ export function ExamClearance() {
       // Assuming IPC exposure via electronAPI
       const res = await (window as any).electronAPI.fees.getTransactions({
         student_id: scanData.trim(),
-        academic_session: '2025/2026', // In production, these come from context
+        academic_session: '2026/2027', // In production, these come from context
         term: 'First Term'
       });
       

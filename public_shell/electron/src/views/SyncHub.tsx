@@ -165,7 +165,7 @@ function PinModal({ title, body, danger = true, onConfirm, onClose, admins }: Pi
 // ═══════════════════════════════════════════════════════════════════════════════
 export function SyncHub() {
   const { license } = useLicense();
-  const currentTier = license?.tier || 'Silver';
+  const currentTier = license?.tier || 'Unified';
   const [deviceSlotsCount, setDeviceSlotsCount] = useState(0);
 
   // ── QR / Pairing state ────────────────────────────────────────────────────

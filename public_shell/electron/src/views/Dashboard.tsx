@@ -35,7 +35,7 @@ export function Dashboard({ onTabChange }: DashboardProps = {}) {
   const [classHierarchy, setClassHierarchy] = useState<string[]>([]);
   const [newClassInput, setNewClassInput] = useState('');
   const [passMark, setPassMark] = useState(50);
-  const [activeSession, setActiveSession] = useState('2025/2026');
+  const [activeSession, setActiveSession] = useState('2026/2027');
   const [snapshot, setSnapshot] = useState<{
     teachers: number;
     students: number;
@@ -71,7 +71,7 @@ export function Dashboard({ onTabChange }: DashboardProps = {}) {
       if (res) {
         setClassHierarchy(Array.isArray(res.class_hierarchy) ? res.class_hierarchy : []);
         setPassMark(parseInt(res.pass_mark_threshold) || 50);
-        setActiveSession(res.current_academic_session || '2025/2026');
+        setActiveSession(res.current_academic_session || '2026/2027');
       }
     } catch (err) {
       console.error('Error fetching settings:', err);

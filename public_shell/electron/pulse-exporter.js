@@ -1,11 +1,15 @@
 const { google } = require('googleapis');
 const { database } = require('@nexus/engine');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const fs = require('fs');
 const path = require('path');
+const { cloudFetch } = require('./cloud-http.js');
 
 const SCOPES = ['https://www.googleapis.com/auth/drive.file'];
 const ALGORITHM = 'aes-256-gcm';
+const SQLITE_HEADER_PREFIX = 'SQLite format 3\0';
+const CLOUD_VAULT_DAILY_CADENCE_MS = 24 * 60 * 60 * 1000;
 
 let electronApp = null;
 try {
@@ -42,20 +46,98 @@ function decodeTokenSchoolId(token) {
     }
 }
 
+function getSyncTokenForVault(db) {
+    const fileToken = getSchoolLicenseToken();
+    if (fileToken) return fileToken;
+    try {
+        const row = db?.prepare?.("SELECT value FROM app_settings WHERE key = 'nexus_sync_token'").get();
+        if (row?.value) return row.value.trim();
+    } catch (_) {}
+    return null;
+}
+
+function getSchoolIdForVault(db, token) {
+    try {
+        const row = db?.prepare?.("SELECT value FROM app_settings WHERE key = 'school_cloud_id'").get();
+        if (row?.value) return row.value.trim();
+    } catch (_) {}
+    return decodeTokenSchoolId(token);
+}
+
+/**
+ * Compresses raw SQLite bytes with gzip and encrypts using AES-256-GCM.
+ */
+function encryptDatabaseSnapshot(dbBuffer, hexKey) {
+    const compressed = zlib.gzipSync(dbBuffer, { level: 6 });
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv(ALGORITHM, Buffer.from(hexKey, 'hex'), iv);
+    const encrypted = Buffer.concat([cipher.update(compressed), cipher.final()]);
+    const authTag = cipher.getAuthTag();
+    return `v2:gzip:${iv.toString('hex')}:${authTag.toString('hex')}:${encrypted.toString('base64')}`;
+}
+
+/**
+ * Decrypts either a v2 compressed snapshot (`v2:gzip:...`) or legacy hex snapshot
+ * (`<iv>:<tag>:<ciphertextHex>`) and verifies the SQLite magic file header.
+ */
+function decryptDatabaseSnapshot(payloadStr, hexKey) {
+    if (!payloadStr || typeof payloadStr !== 'string') {
+        throw new Error('Encrypted snapshot payload is empty');
+    }
+    const cleanKey = String(hexKey || '').trim();
+    if (!/^[0-9a-f]{64}$/i.test(cleanKey)) {
+        throw new Error('Invalid AES-256 backup key');
+    }
+
+    const keyBuf = Buffer.from(cleanKey, 'hex');
+    let sqliteBuf;
+
+    if (payloadStr.startsWith('v2:gzip:')) {
+        const parts = payloadStr.split(':');
+        if (parts.length !== 5) {
+            throw new Error('Malformed v2 encrypted snapshot payload');
+        }
+        const [, , ivHex, tagHex, ctB64] = parts;
+        const decipher = crypto.createDecipheriv(ALGORITHM, keyBuf, Buffer.from(ivHex, 'hex'));
+        decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+        const compressed = Buffer.concat([
+            decipher.update(Buffer.from(ctB64, 'base64')),
+            decipher.final(),
+        ]);
+        sqliteBuf = zlib.gunzipSync(compressed);
+    } else {
+        const parts = payloadStr.split(':');
+        if (parts.length !== 3) {
+            throw new Error('Malformed legacy encrypted snapshot payload');
+        }
+        const [ivHex, tagHex, ctHex] = parts;
+        const decipher = crypto.createDecipheriv(ALGORITHM, keyBuf, Buffer.from(ivHex, 'hex'));
+        decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+        let decrypted = decipher.update(ctHex, 'hex', 'utf8');
+        decrypted += decipher.final('utf8');
+        sqliteBuf = Buffer.from(decrypted, 'base64');
+    }
+
+    if (sqliteBuf.subarray(0, 16).toString('utf8') !== SQLITE_HEADER_PREFIX) {
+        throw new Error('Decrypted snapshot is not a valid SQLite 3 database');
+    }
+    return sqliteBuf;
+}
+
 class PulseExporter {
     constructor() {
         this.oAuth2Client = null;
         this.isSyncing = false;
-        this.getLicenseTier = () => "Silver";
+        this.isVaultBackingUp = false;
+        this.cloudVaultTimer = null;
+        this.driveTimer = null;
+        this.getLicenseTier = () => "Unified Suite";
     }
 
     /**
-     * Initializes the Google OAuth2 client using credentials from DB
+     * Initializes the Google OAuth2 client using credentials from DB (available across Unified Suite)
      */
     async init() {
-        if (this.getLicenseTier() !== 'Diamond') {
-            return;
-        }
         const db = database.getDb();
         const clientId = db.prepare("SELECT value FROM app_settings WHERE key = 'google_client_id'").get()?.value;
         const clientSecret = db.prepare("SELECT value FROM app_settings WHERE key = 'google_client_secret'").get()?.value;
@@ -253,10 +335,6 @@ class PulseExporter {
      * Exports the encrypted cache and full database backup to Google Drive
      */
     async syncToDrive() {
-        if (this.getLicenseTier() !== 'Diamond') {
-            console.warn("[Pulse Exporter] Sync aborted: Diamond tier required. Current tier:", this.getLicenseTier());
-            return;
-        }
         if (!this.oAuth2Client || this.isSyncing) return;
         this.isSyncing = true;
 
@@ -386,7 +464,7 @@ class PulseExporter {
             }
 
             // ── Pillar 2: Cloud Vault (nexus-api + Cloudinary) ──────────────
-            await this.backupDatabaseToCloudVault(encrypted);
+            await this.runCloudVaultBackup({ force: true });
 
             // ── Record Timestamp ───────────────────────────────────────────
             try {
@@ -400,59 +478,246 @@ class PulseExporter {
     }
 
     /**
-     * Uploads the encrypted database snapshot to the Central Cloud Vault (nexus-api / Cloudinary)
+     * Runs an automatic daily Cloud Vault full-DB backup independently of Google Drive.
+     * Checkpoints SQLite WAL, compresses with gzip, encrypts with AES-256-GCM, and
+     * wraps the AES key via nexus-api /api/sync/backup-snapshot for PC crash recovery.
      */
-    async backupDatabaseToCloudVault(encryptedData) {
+    async runCloudVaultBackup({ force = false } = {}) {
+        if (this.isVaultBackingUp) return { ok: false, reason: 'already_running' };
+        this.isVaultBackingUp = true;
         try {
-            const token = getSchoolLicenseToken();
-            if (!token) {
-                console.warn('[Pulse Exporter] Cloud Vault backup skipped: no license file found');
-                return;
-            }
-            const schoolId = decodeTokenSchoolId(token);
-            if (!schoolId) {
-                console.warn('[Pulse Exporter] Cloud Vault backup skipped: invalid school_id in token');
-                return;
+            const db = database.getDb();
+            if (!db || !db.name || db.name === ':memory:') {
+                return { ok: false, reason: 'no_db_file' };
             }
 
-            const API_BASE = process.env.NEXUS_API_URL || 'https://api.nexusos.com.ng';
-            const res = await fetch(`${API_BASE}/api/sync/backup-snapshot`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'x-nexus-sync-token': token,
-                    'Authorization': `Bearer ${token}`,
-                },
-                body: JSON.stringify({
-                    school_id: schoolId,
-                    encrypted_data: encryptedData,
-                    timestamp: Date.now(),
-                }),
-                signal: AbortSignal.timeout(30000),
+            if (!force) {
+                const cloudEnabled = db.prepare("SELECT value FROM app_settings WHERE key = 'cloud_pulse_enabled'").get()?.value;
+                const hasToken = getSyncTokenForVault(db);
+                if (cloudEnabled !== 'true' && !hasToken) {
+                    return { ok: false, reason: 'cloud_not_connected' };
+                }
+
+                const lastVaultRow = db.prepare("SELECT value FROM app_settings WHERE key = 'last_cloud_vault_backup_ts'").get();
+                const lastTs = lastVaultRow?.value ? parseInt(lastVaultRow.value, 10) : 0;
+                if (lastTs && Date.now() - lastTs < CLOUD_VAULT_DAILY_CADENCE_MS) {
+                    return { ok: true, skipped: true, reason: 'cadence_active' };
+                }
+            }
+
+            try { db.pragma('wal_checkpoint(TRUNCATE)'); } catch (_) {}
+
+            if (!fs.existsSync(db.name)) {
+                return { ok: false, reason: 'db_file_missing' };
+            }
+
+            const key = this.getOrCreateSecurityKey();
+            const dbContent = fs.readFileSync(db.name);
+            const encryptedPayload = encryptDatabaseSnapshot(dbContent, key);
+
+            return await this.backupDatabaseToCloudVault(encryptedPayload, {
+                snapshotKey: key,
+                format: 'v2-gzip',
+                db,
             });
-
-            const data = await res.json().catch(() => ({}));
-            if (res.ok && data.ok) {
-                console.log(`[Pulse Exporter] ✅ Cloud Vault backup uploaded successfully: ${data.snapshot_url || 'saved'}`);
-            } else {
-                console.warn(`[Pulse Exporter] Cloud Vault backup response warning:`, data.error || res.statusText);
-            }
-        } catch (cloudErr) {
-            console.warn('[Pulse Exporter] Cloud Vault upload warning (offline or unreachable):', cloudErr.message);
+        } catch (err) {
+            console.warn('[Pulse Exporter] Cloud Vault backup error (non-fatal):', err.message);
+            return { ok: false, error: err.message };
+        } finally {
+            this.isVaultBackingUp = false;
         }
     }
 
     /**
-     * Start periodic sync (e.g., every 30 minutes)
+     * Uploads the encrypted database snapshot to the Central Cloud Vault (nexus-api / Cloudinary)
+     */
+    async backupDatabaseToCloudVault(encryptedData, opts = {}) {
+        try {
+            const db = opts.db || database.getDb();
+            const token = opts.syncToken || getSyncTokenForVault(db);
+            if (!token) {
+                console.warn('[Pulse Exporter] Cloud Vault backup skipped: no sync/license token found');
+                return { ok: false, reason: 'no_token' };
+            }
+            const schoolId = opts.schoolId || getSchoolIdForVault(db, token);
+            if (!schoolId) {
+                console.warn('[Pulse Exporter] Cloud Vault backup skipped: invalid school_id');
+                return { ok: false, reason: 'no_school_id' };
+            }
+
+            const snapshotKey = opts.snapshotKey || this.getOrCreateSecurityKey();
+            const API_BASE = (opts.apiBase || process.env.NEXUS_API_URL || 'https://api.nexusos.com.ng').replace(/\/$/, '');
+            const res = await cloudFetch(
+                `${API_BASE}/api/sync/backup-snapshot`,
+                {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'x-nexus-sync-token': token,
+                        'Authorization': `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({
+                        school_id: schoolId,
+                        encrypted_data: encryptedData,
+                        snapshot_key: snapshotKey,
+                        format: opts.format || 'legacy',
+                        timestamp: Date.now(),
+                    }),
+                },
+                { timeoutMs: 45000, maxAttempts: 2, label: 'CloudVault:Backup', fetchImpl: opts.fetchImpl }
+            );
+
+            const data = await res.json().catch(() => ({}));
+            if (res.ok && data.ok) {
+                try {
+                    db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('last_cloud_vault_backup_ts', ?)").run(String(Date.now()));
+                    if (data.snapshot_url) {
+                        db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('last_cloud_vault_snapshot_url', ?)").run(data.snapshot_url);
+                    }
+                } catch (_) {}
+                console.log(`[Pulse Exporter] ✅ Cloud Vault backup uploaded (${opts.format || 'legacy'}): ${data.snapshot_url || 'saved'}`);
+                return { ok: true, snapshot_url: data.snapshot_url };
+            }
+            console.warn(`[Pulse Exporter] Cloud Vault backup response warning:`, data.error || res.statusText);
+            return { ok: false, error: data.error || res.statusText };
+        } catch (cloudErr) {
+            console.warn('[Pulse Exporter] Cloud Vault upload warning (offline or unreachable):', cloudErr.message);
+            return { ok: false, error: cloudErr.message };
+        }
+    }
+
+    /**
+     * Checks GET /api/sync/backup-snapshot and, if an encrypted snapshot exists with a
+     * wrapped key, downloads, decrypts, verifies SQLite integrity, and swaps the active DB.
+     */
+    async restoreDatabaseFromCloudVault({ db, cloudId, syncToken, apiBase, fetchImpl } = {}) {
+        const activeDb = db || database.getDb();
+        const dbPath = activeDb?.name;
+        if (!dbPath || dbPath === ':memory:') {
+            return { ok: false, restored: false, reason: 'invalid_db_path' };
+        }
+
+        const resolvedBase = (apiBase || process.env.NEXUS_API_URL || 'https://api.nexusos.com.ng').replace(/\/$/, '');
+        const resolvedToken = syncToken || getSyncTokenForVault(activeDb);
+        const resolvedSchoolId = cloudId || getSchoolIdForVault(activeDb, resolvedToken);
+        if (!resolvedToken || !resolvedSchoolId) {
+            return { ok: false, restored: false, reason: 'missing_credentials' };
+        }
+
+        const metaRes = await cloudFetch(
+            `${resolvedBase}/api/sync/backup-snapshot?school_id=${encodeURIComponent(resolvedSchoolId)}`,
+            {
+                method: 'GET',
+                headers: {
+                    'x-nexus-sync-token': resolvedToken,
+                    'Authorization': `Bearer ${resolvedToken}`,
+                },
+            },
+            { timeoutMs: 20000, maxAttempts: 2, label: 'CloudVault:Lookup', fetchImpl }
+        );
+
+        if (metaRes.status === 404) {
+            return { ok: true, restored: false, reason: 'no_snapshot' };
+        }
+
+        const meta = await metaRes.json().catch(() => ({}));
+        if (!metaRes.ok || !meta?.ok || !meta?.snapshot_url) {
+            return { ok: false, restored: false, reason: meta?.error || `HTTP ${metaRes.status}` };
+        }
+
+        let decryptionKey = meta.snapshot_key || null;
+        if (!decryptionKey) {
+            try {
+                decryptionKey = activeDb.prepare("SELECT value FROM app_settings WHERE key = 'pulse_security_key'").get()?.value || null;
+            } catch (_) {}
+        }
+        if (!decryptionKey) {
+            return { ok: false, restored: false, reason: 'missing_snapshot_key' };
+        }
+
+        const snapRes = await cloudFetch(
+            meta.snapshot_url,
+            { method: 'GET' },
+            { timeoutMs: 45000, maxAttempts: 2, label: 'CloudVault:Download', fetchImpl }
+        );
+        if (!snapRes.ok) {
+            return { ok: false, restored: false, reason: `download_http_${snapRes.status}` };
+        }
+
+        const encryptedPayload = await snapRes.text();
+        const sqliteBuffer = decryptDatabaseSnapshot(encryptedPayload.trim(), decryptionKey);
+
+        const tmpPath = `${dbPath}.restore-tmp`;
+        fs.writeFileSync(tmpPath, sqliteBuffer);
+
+        try {
+            if (typeof database.close === 'function') {
+                database.close();
+            } else {
+                try { activeDb.pragma('wal_checkpoint(TRUNCATE)'); } catch (_) {}
+                try { activeDb.close(); } catch (_) {}
+            }
+
+            for (const suffix of ['-wal', '-shm']) {
+                const sidecar = `${dbPath}${suffix}`;
+                if (fs.existsSync(sidecar)) {
+                    try { fs.unlinkSync(sidecar); } catch (_) {}
+                }
+            }
+
+            try {
+                fs.renameSync(tmpPath, dbPath);
+            } catch (_) {
+                fs.copyFileSync(tmpPath, dbPath);
+                try { fs.unlinkSync(tmpPath); } catch (__) {}
+            }
+        } catch (swapErr) {
+            try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (_) {}
+            try { database.init(dbPath); } catch (_) {}
+            throw swapErr;
+        }
+
+        const restoredDb = database.init(dbPath);
+        try {
+            restoredDb.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('pulse_security_key', ?)").run(decryptionKey);
+        } catch (_) {}
+
+        console.log(`[Pulse Exporter] ✅ Restored full Cloud Vault snapshot (${sqliteBuffer.length} bytes) into ${dbPath}`);
+        return {
+            ok: true,
+            restored: true,
+            db: restoredDb,
+            snapshotTimestamp: meta.timestamp || null,
+            snapshotUrl: meta.snapshot_url,
+            snapshotKey: decryptionKey,
+        };
+    }
+
+    /**
+     * Schedules automatic daily Cloud Vault full-DB backups independent of Google Drive.
+     */
+    startCloudVaultSchedule(intervalMs = 6 * 60 * 60 * 1000) {
+        if (this.cloudVaultTimer) clearInterval(this.cloudVaultTimer);
+        setTimeout(() => {
+            this.runCloudVaultBackup().catch(() => {});
+        }, 45 * 1000);
+        this.cloudVaultTimer = setInterval(() => {
+            this.runCloudVaultBackup().catch(() => {});
+        }, intervalMs);
+    }
+
+    /**
+     * Start periodic Google Drive sync (e.g., every 30 minutes)
      */
     startPeriodicSync(intervalMs = 30 * 60 * 1000) {
-        if (this.getLicenseTier() !== 'Diamond') {
-            console.warn("[Pulse Exporter] Periodic sync aborted: Diamond tier required.");
-            return;
-        }
-        setInterval(() => this.syncToDrive(), intervalMs);
+        if (!this.oAuth2Client) return;
+        if (this.driveTimer) clearInterval(this.driveTimer);
+        this.driveTimer = setInterval(() => this.syncToDrive(), intervalMs);
         this.syncToDrive();
     }
 }
 
-module.exports = new PulseExporter();
+const exporterInstance = new PulseExporter();
+exporterInstance.encryptDatabaseSnapshot = encryptDatabaseSnapshot;
+exporterInstance.decryptDatabaseSnapshot = decryptDatabaseSnapshot;
+module.exports = exporterInstance;

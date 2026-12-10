@@ -32,7 +32,7 @@ export function LiveQuiz() {
             border: '1px solid rgba(0, 229, 255, 0.3)'
           }}
         >
-          💎 Diamond Tier
+          💎 Unified Suite
         </span>
       </div>
 
@@ -128,7 +128,7 @@ export function LiveQuiz() {
             <div>
               <div style={{ fontWeight: 700, color: '#c084fc', marginBottom: '4px', fontSize: '14px' }}>Marketing & Pitch Mode Enablement</div>
               <div style={{ fontSize: '12px', color: 'var(--text-dim)', lineHeight: '1.6' }}>
-                While reserved for the <strong>Diamond Plan</strong> subscription, sales representatives can activate **Pitch Mode** in the settings. This runs a simulated lobby session with virtual mock contestants, allowing you to showcase live buzzer races during demos to close deals with school admins instantly.
+                Included in the <strong>Unified Suite</strong> for all schools — representatives can also activate <strong>Pitch Mode</strong> in the settings. This runs a simulated lobby session with virtual mock contestants, allowing you to showcase live buzzer races during demos to close deals with school admins instantly.
               </div>
             </div>
           </div>

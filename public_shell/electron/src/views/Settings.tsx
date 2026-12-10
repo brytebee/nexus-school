@@ -3698,7 +3698,7 @@ export function Settings({ onResetSuccess, onTabChange }: SettingsProps) {
                         </div>
                       </div>
                       <p style={{ margin: '10px 0 0', fontSize: '11px', color: 'var(--text-dim)' }}>
-                        Unlimited students — your subscription tier sets the price, not a student cap.
+                        Unlimited students — your unified license covers every enrolled learner with zero per-student fees.
                       </p>
                     </div>
 
@@ -3751,7 +3751,7 @@ export function Settings({ onResetSuccess, onTabChange }: SettingsProps) {
 
                     {/* Info note */}
                     <div style={{ padding: '12px 14px', background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.07)', borderRadius: '8px', fontSize: '11px', color: 'var(--text-dim)', lineHeight: 1.7 }}>
-                      💡 <strong style={{ color: '#fff' }}>How it works:</strong> Your active subscription gives your school unlimited students. Tiers (Silver, Gold, Diamond) determine your flat subscription price. Expiry is enforced — keep your subscription active to retain access.
+                      💡 <strong style={{ color: '#fff' }}>How it works:</strong> Your Unified School OS license includes every feature and unlimited students with zero per-student termly fees. Cloud services renew once annually for domain and database hosting.
                     </div>
 
                   </div>

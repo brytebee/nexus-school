@@ -15,7 +15,7 @@ export interface TermConfigState {
 const DEFAULT_TERMS = ['First Term', 'Second Term', 'Third Term'];
 
 export function useTermConfig(): TermConfigState {
-  const [session, setSession] = useState<string>('2025/2026');
+  const [session, setSession] = useState<string>('2026/2027');
   const [term, setTerm] = useState<string>('First Term');
   const [termsList, setTermsList] = useState<string[]>(DEFAULT_TERMS);
   const [periodLabel, setPeriodLabel] = useState<string>('term');

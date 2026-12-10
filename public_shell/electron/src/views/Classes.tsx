@@ -538,7 +538,7 @@ export default function Classes() {
   const [classHierarchy, setClassHierarchy] = useState<string[]>([]);
   const [newClassInput, setNewClassInput] = useState('');
   const [globalPassMark, setGlobalPassMark] = useState(50);
-  const [activeSession, setActiveSession] = useState('2025/2026');
+  const [activeSession, setActiveSession] = useState('2026/2027');
   
   const [isHierarchyOpen, setIsHierarchyOpen] = useState(false);
   const [isGlobalPassMarkOpen, setIsGlobalPassMarkOpen] = useState(false);
@@ -608,7 +608,7 @@ export default function Classes() {
       if (res) {
         setClassHierarchy(Array.isArray(res.class_hierarchy) ? res.class_hierarchy : []);
         setGlobalPassMark(parseInt(res.pass_mark_threshold) || 50);
-        setActiveSession(res.current_academic_session || '2025/2026');
+        setActiveSession(res.current_academic_session || '2026/2027');
         if (res.term_structure) {
           try { setTermStructure(JSON.parse(res.term_structure)); } catch (_) {}
         }

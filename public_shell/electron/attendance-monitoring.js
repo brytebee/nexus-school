@@ -223,7 +223,7 @@ function getMonitorFilters(db) {
     enableDaily: getSettingValue(db, 'enable_daily_attendance', true) === true || getSettingValue(db, 'enable_daily_attendance', 'true') === 'true',
     enableSubject: getSettingValue(db, 'enable_subject_attendance', false) === true || getSettingValue(db, 'enable_subject_attendance', 'false') === 'true',
     attendanceScope: String(getSettingValue(db, 'teacher_attendance_scope', 'form_class_only') || 'form_class_only'),
-    academicSession: termCfg.academic_session || '2025/2026',
+    academicSession: termCfg.academic_session || '2026/2027',
     term: termCfg.term || 'First Term',
   };
 }

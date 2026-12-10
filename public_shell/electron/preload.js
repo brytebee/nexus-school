@@ -449,6 +449,11 @@ const nexusAPI = {
         students:       (payload) => ipcRenderer.invoke('app:rollover-students', payload),
         student:        (payload) => ipcRenderer.invoke('app:rollover-student', payload),
     },
+
+    // ── Grade Audit Trail ─────────────────────────────────────────────
+    grades: {
+        getAuditLogs: (opts) => ipcRenderer.invoke('grades:get-audit-logs', opts),
+    },
 };
 
 

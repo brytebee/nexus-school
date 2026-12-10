@@ -458,7 +458,7 @@
                 title: document.getElementById("deploy-title").value,
                 bank_id: document.getElementById("deploy-bank").value,
                 class_name: document.getElementById("deploy-class").value,
-                academic_session: "2025/2026", // Should pull from config ideally
+                academic_session: "2026/2027", // Should pull from config ideally
                 term: "First",
                 question_count: parseInt(document.getElementById("deploy-count").value),
                 duration_minutes: parseInt(document.getElementById("deploy-duration").value),

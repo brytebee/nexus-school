@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 
 export interface LicenseStatus {
-  tier: 'Standalone' | 'Silver' | 'Gold' | 'Diamond' | 'INVALID';
+  tier: 'unified' | 'Unified Suite' | 'Standalone' | 'Silver' | 'Gold' | 'Diamond' | 'INVALID';
   locked: boolean;
   is_activated?: boolean;
   registration_ts?: number;

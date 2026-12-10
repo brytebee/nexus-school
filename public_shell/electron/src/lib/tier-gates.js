@@ -1,5 +1,9 @@
 // Tier Gates logic - extracted from nav.js
 
+/**
+ * @deprecated Legacy tier hierarchy retained for backward-compatibility imports only.
+ * All schools receive the Unified Suite with zero tier-based UI locking.
+ */
 const TIER_LEVELS = {
   Standalone: 1,
   Silver: 1,

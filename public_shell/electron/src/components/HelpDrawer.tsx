@@ -3,7 +3,7 @@ import React from 'react';
 interface HelpItem {
   icon: string;
   title: string;
-  tier: 'Silver' | 'Gold' | 'Diamond' | null;
+  tier: 'Unified' | null;
   desc: string;
 }
 
@@ -96,7 +96,7 @@ const VIEW_HELP: Record<string, HelpItem> = {
     icon: 'ℹ️',
     title: 'About Nexus School OS',
     tier: null,
-    desc: `Your license status, system information, and support details.<br><br><strong style="color:#10b981;">License info:</strong><br>• <em>Subscription Plan</em> — Flat 3-tier school suite license<br>• <em>Student Quota</em> — Unlimited students included<br>• <em>Expiry Date</em> — when your Sovereign Shield license expires<br><br><strong style="color:#10b981;">To activate / upgrade:</strong><br>1. Copy your <em>Hardware Fingerprint</em> from this screen<br>2. Send it to your Nexus Partner<br>3. Enter the license key they provide to activate.`
+    desc: `Your license status, system information, and support details.<br><br><strong style="color:#10b981;">License info:</strong><br>• <em>Subscription Plan</em> — Unified School OS Suite (all features included)<br>• <em>Student Quota</em> — Unlimited students included<br>• <em>Renewal Cycle</em> — Annual Domain & Database cycle.<br><br><strong style="color:#10b981;">To activate / renew:</strong><br>1. Copy your <em>Hardware Fingerprint</em> from this screen<br>2. Contact your Nexus Partner or open Billing in your portal<br>3. Enter the license key or sync activation to continue.`
   },
   'live-quiz': {
     icon: '⚡',
@@ -130,58 +130,21 @@ interface HelpDrawerProps {
   activeTab: string;
 }
 
-const getTierConfig = (tier: 'Silver' | 'Gold' | 'Diamond' | null) => {
-  switch (tier) {
-    case 'Diamond':
-      return {
-        name: 'Diamond Plan',
-        accentColor: '#00E5FF', // Electric Cyan
-        badgeBg: 'rgba(0, 229, 255, 0.08)',
-        badgeBorder: 'rgba(0, 229, 255, 0.25)',
-        iconBg: 'rgba(0, 229, 255, 0.04)',
-        iconBorder: 'rgba(0, 229, 255, 0.2)',
-        cardHoverBg: 'rgba(0, 229, 255, 0.015)',
-        cardHoverBorder: 'rgba(0, 229, 255, 0.25)',
-        bulletBg: 'rgba(0, 229, 255, 0.08)',
-        bulletBorder: 'rgba(0, 229, 255, 0.25)',
-        bulletColor: '#00E5FF',
-        ctaBg: '#00E5FF',
-        ctaHoverBg: '#00B4D8'
-      };
-    case 'Gold':
-      return {
-        name: 'Gold Plan',
-        accentColor: '#F59E0B', // Rich Warning Amber/Gold
-        badgeBg: 'rgba(245, 158, 11, 0.08)',
-        badgeBorder: 'rgba(245, 158, 11, 0.25)',
-        iconBg: 'rgba(245, 158, 11, 0.04)',
-        iconBorder: 'rgba(245, 158, 11, 0.2)',
-        cardHoverBg: 'rgba(245, 158, 11, 0.015)',
-        cardHoverBorder: 'rgba(245, 158, 11, 0.25)',
-        bulletBg: 'rgba(245, 158, 11, 0.08)',
-        bulletBorder: 'rgba(245, 158, 11, 0.25)',
-        bulletColor: '#F59E0B',
-        ctaBg: '#F59E0B',
-        ctaHoverBg: '#D97706'
-      };
-    default:
-      return {
-        name: 'All Plans',
-        accentColor: '#10B981', // Rich Success Green
-        badgeBg: 'rgba(16, 185, 129, 0.08)',
-        badgeBorder: 'rgba(16, 185, 129, 0.25)',
-        iconBg: 'rgba(16, 185, 129, 0.04)',
-        iconBorder: 'rgba(16, 185, 129, 0.2)',
-        cardHoverBg: 'rgba(16, 185, 129, 0.015)',
-        cardHoverBorder: 'rgba(16, 185, 129, 0.25)',
-        bulletBg: 'rgba(16, 185, 129, 0.08)',
-        bulletBorder: 'rgba(16, 185, 129, 0.25)',
-        bulletColor: '#10B981',
-        ctaBg: '#10B981',
-        ctaHoverBg: '#0E9F6E'
-      };
-  }
-};
+const getTierConfig = (_tier: 'Unified' | null) => ({
+  name: 'Unified Suite',
+  accentColor: '#10B981', // Rich Success Green
+  badgeBg: 'rgba(16, 185, 129, 0.08)',
+  badgeBorder: 'rgba(16, 185, 129, 0.25)',
+  iconBg: 'rgba(16, 185, 129, 0.04)',
+  iconBorder: 'rgba(16, 185, 129, 0.2)',
+  cardHoverBg: 'rgba(16, 185, 129, 0.015)',
+  cardHoverBorder: 'rgba(16, 185, 129, 0.25)',
+  bulletBg: 'rgba(16, 185, 129, 0.08)',
+  bulletBorder: 'rgba(16, 185, 129, 0.25)',
+  bulletColor: '#10B981',
+  ctaBg: '#10B981',
+  ctaHoverBg: '#0E9F6E'
+});
 
 export function HelpDrawer({ isOpen, onClose, activeTab }: HelpDrawerProps) {
   if (!isOpen) return null;

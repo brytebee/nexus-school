@@ -1,13 +1,15 @@
 const TIER_DISPLAY = {
-  standalone: 'Standalone',
-  silver:     'Silver',
-  gold:       'Gold',
-  diamond:    'Diamond',
+  unified:    'Unified Suite',
+  standalone: 'Unified Suite',
+  silver:     'Unified Suite',
+  gold:       'Unified Suite',
+  diamond:    'Unified Suite',
 };
 
-/** Converts any tier casing to its canonical Title Case display name. */
+/** Converts any legacy or current tier slug to the canonical Unified Suite display name. */
 function toDisplayTier(tier) {
-  return TIER_DISPLAY[(tier || '').toLowerCase()] ?? tier;
+  if (!tier) return 'Unified Suite';
+  return TIER_DISPLAY[String(tier).toLowerCase()] ?? 'Unified Suite';
 }
 
 module.exports = { toDisplayTier };

@@ -217,7 +217,7 @@ function createFeePulseService({
 
     try {
       const termConfig = db.prepare('SELECT * FROM school_term_config WHERE id = 1').get() || {
-        academic_session: '2025/2026',
+        academic_session: '2026/2027',
         term: 'First Term'
       };
       const session = termConfig.academic_session;

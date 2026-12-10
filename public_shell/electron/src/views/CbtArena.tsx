@@ -1226,7 +1226,7 @@ export function CbtArena({ onOpenHelp }: CbtArenaProps) {
       delivery_mode: deployDeliveryMode,
       class_level: deployClassLevel,
       class_arm: deployClassArm || null,
-      academic_session: academicSession || '2025/2026',
+      academic_session: academicSession || '2026/2027',
       term: deployTerm || availableTerms[0] || 'First',
       pc_count: deployPcCount,
       question_count: resolvedQuestionCount,
@@ -2089,7 +2089,7 @@ export function CbtArena({ onOpenHelp }: CbtArenaProps) {
     try {
       const res = await window.electronAPI.fees.getTransactions({
         student_id: scanData.trim(),
-        academic_session: academicSession || configSession || '2025/2026',
+        academic_session: academicSession || configSession || '2026/2027',
         term: deployTerm || termsList[0] || 'First Term'
       });
       
