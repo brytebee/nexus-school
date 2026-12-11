@@ -24,6 +24,7 @@ const crypto = require("crypto");
 const os = require("os");
 const dgram = require("dgram");
 const { database, server, reports } = require("@nexus/engine");
+const reportAssembler = require("@nexus/engine").reportAssembler || require("@nexus/engine/src/report-assembler");
 const gradingConfigResolver = require("@nexus/engine").gradingConfigResolver || (() => {
   try { return require("../../private_engine/src/gradingConfigResolver"); }
   catch (_) { return require("@nexus/engine/src/gradingConfigResolver"); }
@@ -1125,7 +1126,9 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
             const tid = t.teacherId || t.id;
             upsertTeacher.run(tid, t.name, t.phone || null, t.email || null, t.signature || null);
             if (upsertFormTeacher && t.formClass) {
-                try { upsertFormTeacher.run(t.formClass, tid); } catch (_) {}
+                for (const fc of String(t.formClass).split(',').map(s => s.trim()).filter(Boolean)) {
+                    try { upsertFormTeacher.run(fc, tid); } catch (_) {}
+                }
             }
             seededTeachers++;
         }
@@ -8267,19 +8270,8 @@ ipcMain.handle("query-results", (event, { scope, session, term, class_name, subj
       excludeUnregisteredFromTotals = termCfgForExclude.exclude_unregistered_from_totals === 1;
     } catch (_) { /* safety net — defaults to false */ }
     
-    // V2.1 Optimized: Fetch all form teachers into a map once per batch
-    const formTeacherMap = new Map();
-    const formTeacherNormMap = new Map();
-    db.prepare(`
-      SELECT f.class_name, t.name, t.signature 
-      FROM form_teachers f
-      JOIN teachers t ON f.teacher_id = t.id
-    `).all().forEach(ft => {
-      formTeacherMap.set(ft.class_name, ft);
-      if (ft.class_name) {
-        formTeacherNormMap.set(ft.class_name.toLowerCase().replace(/[^a-z0-9]/g, ''), ft);
-      }
-    });
+    // V2.1 Optimized: Fetch all form teachers into a shared lookup once per batch
+    const formTeacherLookup = reportAssembler.buildFormTeacherLookup(db);
 
     // Allocated class subjects lookup (prevents false Unreg. badges on valid class subjects)
     const classAllocatedSubjMap = new Map();
@@ -8407,11 +8399,8 @@ ipcMain.handle("query-results", (event, { scope, session, term, class_name, subj
       const domains = getDomains.all(stu.id, session, term);
       const remark = getRemark.get(stu.id, session, term) || {};
 
-      // NEW: Look up form teacher for this class
-      const ft = formTeacherMap.get(fullClassName)
-        || formTeacherNormMap.get(fullClassName.toLowerCase().replace(/[^a-z0-9]/g, ''))
-        || (!stu.class_arm ? (formTeacherMap.get(stu.class_name) || formTeacherNormMap.get((stu.class_name || '').toLowerCase().replace(/[^a-z0-9]/g, ''))) : null)
-        || {};
+      // Look up form teacher for this class (exact, normalized, class-level, and remark-author fallback)
+      const ft = reportAssembler.resolveFormTeacherForStudent(db, formTeacherLookup, stu, remark);
 
       // Resolve attendance using school-wide days opened as uniform denominator
       const { total_days: classTotalDays, days_attended: daysAttended } =

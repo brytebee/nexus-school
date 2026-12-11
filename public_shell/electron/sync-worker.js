@@ -1287,10 +1287,9 @@ async function pushStaffRosterToWebsite(options = {}) {
       teachers = db.prepare(`
         SELECT t.id, t.name, t.email, t.phone, t.password_hash,
                COALESCE(t.is_active, 1) as is_active,
-               f.class_name as form_class,
+               (SELECT GROUP_CONCAT(f.class_name, ', ') FROM form_teachers f WHERE f.teacher_id = t.id) as form_class,
                COALESCE(t.updated_at, '') as updated_at
         FROM teachers t
-        LEFT JOIN form_teachers f ON f.teacher_id = t.id
       `).all();
     } catch (_) {
       try {
@@ -2147,9 +2146,11 @@ function reconcileStaffPullData(db, data) {
 
               const hostClass = t.formClass || t.form_class;
               if (hostClass && upsertFormTeacher) {
-                try {
-                  upsertFormTeacher.run(hostClass, teacherId);
-                } catch (_) {}
+                for (const fc of String(hostClass).split(',').map(s => s.trim()).filter(Boolean)) {
+                  try {
+                    upsertFormTeacher.run(fc, teacherId);
+                  } catch (_) {}
+                }
               }
             } catch (_) {}
           }
