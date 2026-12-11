@@ -29,6 +29,7 @@ const gradingConfigResolver = require("@nexus/engine").gradingConfigResolver || 
   catch (_) { return require("@nexus/engine/src/gradingConfigResolver"); }
 })();
 const scholar = require("@nexus/engine").scholar || require("@nexus/engine/src/scholar");
+const attendanceLib = require("./src/lib/attendance");
 const { startServer, setSchoolConfig, setSchoolLicense, setActivationStatus, revokeDevice, logActivity,
         handleCSVUpload, handleGradesCSVUpload, handleAttendanceCSVUpload, handleClassesCSVUpload,
         handleFeeStructureCSVUpload, handleFeePaymentCSVUpload, handleFeeAdjustmentCSVUpload,
@@ -854,6 +855,10 @@ ipcMain.handle("sync:cloud-bootstrap", async (_event, { slug, email, hardwareId,
     persist('school_tier',          bootstrapData.school?.tier ?? '');
     persist('cloud_bootstrap_at',   String(Date.now()));
     if (hwId) persist('hardware_id', hwId);
+    const syncedBootSlug = syncWorker.persistCanonicalPortalSlug(db, bootstrapData.sync_meta?.portal_slug ?? slug);
+    if (syncedBootSlug && identityPacket) {
+      identityPacket = { ...identityPacket, portalSlug: syncedBootSlug };
+    }
 
     // logo_url stored separately for identity panel rendering
     if (bootstrapData.school?.logo_url) persist('school_logo_url', bootstrapData.school.logo_url);
@@ -948,6 +953,7 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
         persistOnDb(targetDb, 'cloud_bootstrap_at', String(Date.now()));
         if (hwId) persistOnDb(targetDb, 'hardware_id', hwId);
         if (bootstrapData.school?.logo_url) persistOnDb(targetDb, 'school_logo_url', bootstrapData.school.logo_url);
+        syncWorker.persistCanonicalPortalSlug(targetDb, bootstrapData.sync_meta?.portal_slug ?? slug);
     };
     persistConnectMetadata(db);
 
@@ -1407,11 +1413,14 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
         }
     }
 
+    const canonicalPortalSlug = (bindData?.slug && String(bindData.slug).trim()) || portalSlug;
+    syncWorker.persistCanonicalPortalSlug(db, canonicalPortalSlug);
+
     // Update in-memory identity packet with all cloud binding metadata
     identityPacket = {
         ...identityPacket,
         name: resolvedSchoolName,
-        portalSlug: portalSlug,
+        portalSlug: canonicalPortalSlug,
         logoUrl: resolvedLogoUrl,
         logoBase64: logoBase64 || identityPacket.logoBase64,
         themePrimary: bindData?.theme?.primaryColor || bootstrapData.school?.theme_primary || identityPacket.themePrimary,
@@ -1422,8 +1431,8 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
         email: bindData?.email || identityPacket.email || '',
         signature: bindData?.principalName || identityPacket.signature || '',
         principalSignBase64: principalSignBase64 || identityPacket.principalSignBase64,
-        stampStyle: bindData?.stamp_style || bootstrapData.school?.stamp_style || identityPacket.stampStyle || 'classic_round',
-        stampCustomColor: bindData?.stamp_custom_color || bootstrapData.school?.stamp_custom_color || identityPacket.stampCustomColor || '',
+        stampStyle: bindData?.stampStyle || bindData?.stamp_style || bootstrapData.school?.stamp_style || identityPacket.stampStyle || 'classic_round',
+        stampCustomColor: (bindData?.stampCustomColor ?? bindData?.stamp_custom_color ?? bootstrapData.school?.stamp_custom_color ?? identityPacket.stampCustomColor) || '',
     };
 
     // Persist to app_settings
@@ -8258,32 +8267,33 @@ ipcMain.handle("query-results", (event, { scope, session, term, class_name, subj
       excludeUnregisteredFromTotals = termCfgForExclude.exclude_unregistered_from_totals === 1;
     } catch (_) { /* safety net — defaults to false */ }
     
-    const getTermAttendance = db.prepare(
-      "SELECT total_days, days_attended FROM student_attendance WHERE student_id = ? AND academic_session = ? AND term = ?"
-    );
-    
     // V2.1 Optimized: Fetch all form teachers into a map once per batch
     const formTeacherMap = new Map();
+    const formTeacherNormMap = new Map();
     db.prepare(`
       SELECT f.class_name, t.name, t.signature 
       FROM form_teachers f
       JOIN teachers t ON f.teacher_id = t.id
-    `).all().forEach(ft => formTeacherMap.set(ft.class_name, ft));
+    `).all().forEach(ft => {
+      formTeacherMap.set(ft.class_name, ft);
+      if (ft.class_name) {
+        formTeacherNormMap.set(ft.class_name.toLowerCase().replace(/[^a-z0-9]/g, ''), ft);
+      }
+    });
 
-    // Gold Phase A: Daily Attendance Aggregation
-    const classDaysMap = new Map();
-    db.prepare(`
-      SELECT class_name, count(DISTINCT date) as total_days 
-      FROM daily_attendance 
-      WHERE academic_session = ? AND term = ? 
-      GROUP BY class_name
-    `).all(session, term).forEach(r => classDaysMap.set(r.class_name, r.total_days));
+    // Allocated class subjects lookup (prevents false Unreg. badges on valid class subjects)
+    const classAllocatedSubjMap = new Map();
+    try {
+      db.prepare(`SELECT class_name, subject FROM teacher_allocations`).all().forEach(a => {
+        if (!a.class_name || !a.subject) return;
+        const k = a.class_name.trim().toLowerCase();
+        if (!classAllocatedSubjMap.has(k)) classAllocatedSubjMap.set(k, new Set());
+        classAllocatedSubjMap.get(k).add(a.subject.trim().toLowerCase());
+      });
+    } catch (_) {}
 
-    const getStudentAttendanceCount = db.prepare(`
-      SELECT count(*) as days_attended 
-      FROM daily_attendance 
-      WHERE student_id = ? AND status IN ('Present', 'Late') AND academic_session = ? AND term = ?
-    `);
+    // Global school-wide attendance resolver: total_days is uniform across the entire school
+    const attendanceResolver = attendanceLib.createSchoolAttendanceResolver(db, session, term);
 
     // Dynamic fee_status: ALL tiers check student_fees balance from student_fees table.
     // No fee record this term → student hasn't been billed → treat as cleared.
@@ -8342,25 +8352,39 @@ ipcMain.handle("query-results", (event, { scope, session, term, class_name, subj
       const records = getRecords.all(stu.id, session, term);
       const explicitSubjs = getExplicitSubjects.all(stu.id).map(r => r.subject);
 
-      // Map explicit subjects. If a record exists, use that.
-      // If a record exists that ISN'T in explicit subjects, we still include it to avoid data loss.
+      const fullClassName = (stu.class_arm && !stu.class_name.includes(stu.class_arm))
+        ? `${stu.class_name} ${stu.class_arm}`
+        : stu.class_name;
+      const baseClassName = fullClassName.split(' ').slice(0, -1).join(' ') || fullClassName;
+
+      // Map explicit subjects only when no grade records exist yet; avoid flagging active
+      // allocated subjects or unseeded schools as Unreg.
       const resolvedSubjects = new Map();
-      
-      // Build a Set of registered subject names for O(1) lookup
-      const explicitSubjsSet = new Set(explicitSubjs);
+      const explicitNormSet = new Set(explicitSubjs.map(s => String(s || '').trim().toLowerCase()));
+      const allocSubjSet = new Set([
+        ...(classAllocatedSubjMap.get(String(fullClassName || '').trim().toLowerCase()) || []),
+        ...(classAllocatedSubjMap.get(String(stu.class_name || '').trim().toLowerCase()) || []),
+        ...(classAllocatedSubjMap.get(String(baseClassName || '').trim().toLowerCase()) || []),
+      ]);
 
-      // Seed registered subjects first (score may remain null if not yet graded)
-      explicitSubjs.forEach(sName => {
-        resolvedSubjects.set(sName, { name: sName, score: null, breakdown: {}, isRegistered: true });
-      });
+      if (records.length === 0) {
+        explicitSubjs.forEach(sName => {
+          resolvedSubjects.set(sName, { name: sName, score: null, breakdown: {}, isRegistered: true });
+        });
+      }
 
-      // Merge grade records; tag each as registered (in student_subjects) or unregistered (score recorded but no formal enrolment)
+      // Merge grade records; tag as registered if explicitly enrolled, unseeded (size===0), or class-allocated
       records.forEach(r => {
+        const normSubj = String(r.subject || '').trim().toLowerCase();
+        const registered =
+          explicitNormSet.size === 0 ||
+          explicitNormSet.has(normSubj) ||
+          allocSubjSet.has(normSubj);
         resolvedSubjects.set(r.subject, {
           name: r.subject,
           score: r.score,
           breakdown: (() => { try { const p = JSON.parse(r.breakdown); return (p && typeof p === 'object') ? p : {}; } catch { return {}; } })(),
-          isRegistered: explicitSubjsSet.has(r.subject),
+          isRegistered: registered,
         });
       });
 
@@ -8382,25 +8406,16 @@ ipcMain.handle("query-results", (event, { scope, session, term, class_name, subj
 
       const domains = getDomains.all(stu.id, session, term);
       const remark = getRemark.get(stu.id, session, term) || {};
-      const fullClassName = (stu.class_arm && !stu.class_name.includes(stu.class_arm))
-        ? `${stu.class_name} ${stu.class_arm}`
-        : stu.class_name;
 
       // NEW: Look up form teacher for this class
-      const ft = formTeacherMap.get(fullClassName) || {};
+      const ft = formTeacherMap.get(fullClassName)
+        || formTeacherNormMap.get(fullClassName.toLowerCase().replace(/[^a-z0-9]/g, ''))
+        || (!stu.class_arm ? (formTeacherMap.get(stu.class_name) || formTeacherNormMap.get((stu.class_name || '').toLowerCase().replace(/[^a-z0-9]/g, ''))) : null)
+        || {};
 
-      // Resolve attendance: check term-level student_attendance first, then fall back to daily roll calls
-      const termAtt = getTermAttendance.get(stu.id, session, term);
-      let classTotalDays = 0;
-      let daysAttended = 0;
-      if (termAtt) {
-        classTotalDays = termAtt.total_days;
-        daysAttended = termAtt.days_attended;
-      } else {
-        classTotalDays = classDaysMap.get(fullClassName) || 0;
-        const attRow = getStudentAttendanceCount.get(stu.id, session, term) || { days_attended: 0 };
-        daysAttended = attRow.days_attended;
-      }
+      // Resolve attendance using school-wide days opened as uniform denominator
+      const { total_days: classTotalDays, days_attended: daysAttended } =
+        attendanceResolver.getStudentAttendance(stu.id);
 
       // Section-aware attendance score injection — aligns preview total_score/average with PDF output.
       const secCfgForStudent = gradingConfigResolver.resolveSectionResultConfig({
@@ -9755,7 +9770,18 @@ ipcMain.handle("results:publish", async (event, { term, academicSession, student
     event.sender.send("publish:progress", { stage: "generating", message: "Stage 1/2: Preparing result PDFs & save-points…" });
 
     const { results, parentMap, skipped, skippedNoPhone = 0, total, cachedCount = 0, lastError = null } =
-      await resultDispatcher.compileBatchAndUpload(db, term, academicSession, baseDir, studentIds, Boolean(forceRecompile), templateId || 'clean_slate');
+      await resultDispatcher.compileBatchAndUpload(
+        db,
+        term,
+        academicSession,
+        baseDir,
+        studentIds,
+        Boolean(forceRecompile),
+        templateId || 'clean_slate',
+        (progress) => {
+          try { event.sender.send("publish:progress", progress); } catch (_) {}
+        }
+      );
 
     if (results.length === 0) {
       const errorDetail = total === 0

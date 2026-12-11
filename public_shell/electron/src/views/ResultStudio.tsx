@@ -868,22 +868,61 @@ export function ResultStudio() {
     const isEndTerm =
       currentTerm.toLowerCase().includes("third") ||
       currentTerm.toLowerCase().includes("3rd");
-    const isILS = ilsClassType === 'ILS';
 
     setRemarksData((prev) =>
       prev.map((student) => {
         let remark = student.remark;
         let princ = student.principal_remark;
-        const avgRaw = parseFloat(student.average);
-        const hasILSData = isILS && Array.isArray((student as any).il_subjects);
-        const hasGrades = hasILSData || !isNaN(avgRaw);
-        const avg = !isNaN(avgRaw) ? avgRaw : 0;
 
-        if (!remark) {
+        const ilSubs: any[] = Array.isArray((student as any).il_subjects) ? (student as any).il_subjects : [];
+        const isILSStudent =
+          ilsClassType === 'ILS' ||
+          (student as any).curriculum_type === 'ILS' ||
+          ilSubs.length > 0;
+
+        // Compute numeric average uniformly across Standard (Nigerian/British) and ILS/ACE objects
+        let avg = parseFloat(student.average);
+        let hasGrades = !isNaN(avg);
+        if (isILSStudent) {
+          let pacTotal = 0;
+          let pacCount = 0;
+          const subjectAvgs: number[] = [];
+          for (const sub of ilSubs) {
+            if (sub?.packs && typeof sub.packs === 'object') {
+              for (const val of Object.values(sub.packs)) {
+                if (val !== null && val !== undefined && val !== '') {
+                  const n = Number(val);
+                  if (Number.isFinite(n)) {
+                    pacTotal += n;
+                    pacCount += 1;
+                  }
+                }
+              }
+            }
+            if (typeof sub?.average === 'number' && Number.isFinite(sub.average) && sub.average > 0) {
+              subjectAvgs.push(sub.average);
+            }
+          }
+          if (pacCount > 0) {
+            avg = pacTotal / pacCount;
+            hasGrades = true;
+          } else if (subjectAvgs.length > 0) {
+            avg = subjectAvgs.reduce((a, b) => a + b, 0) / subjectAvgs.length;
+            hasGrades = true;
+          } else if (ilSubs.some((s) => (s?.packs_completed ?? 0) > 0 || (s?.total_score ?? 0) > 0)) {
+            hasGrades = true;
+            if (isNaN(avg)) avg = 0;
+          }
+        }
+        if (isNaN(avg)) avg = 0;
+
+        const isPlaceholderRemark = !remark || remark === "No academic records for this term.";
+        const isPlaceholderPrinc = !princ || princ === "No academic records.";
+
+        if (isPlaceholderRemark) {
           if (!hasGrades) {
             remark = "No academic records for this term.";
-          } else if (isILS) {
-            // ILS-flavored teacher remarks based on PAC average
+          } else if (isILSStudent) {
             if (avg >= 80)
               remark = "An excellent PAC performance. Keep excelling!";
             else if (avg >= 70)
@@ -898,11 +937,10 @@ export function ResultStudio() {
               remark = "A good result, but there is room for more effort.";
           }
         }
-        if (!princ) {
+        if (isPlaceholderPrinc) {
           if (!hasGrades) {
             princ = "No academic records.";
-          } else if (isILS) {
-            // ILS-flavored manager remarks
+          } else if (isILSStudent) {
             if (avg >= 80)
               princ = "Outstanding dedication to the ILS curriculum. Well done!";
             else if (avg >= 70)

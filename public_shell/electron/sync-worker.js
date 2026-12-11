@@ -3,6 +3,7 @@
 const { database, gradingConfigResolver } = require("@nexus/engine");
 const { getMatchableDigits } = require("./phone-utils");
 const { normalizeAttendanceStatus } = require("./attendance-monitoring");
+const attendanceLib = require("./src/lib/attendance");
 const path = require("path");
 const crypto = require("crypto");
 const { cloudFetch, downloadPhotoAsDataUri } = require("./cloud-http.js");
@@ -354,10 +355,16 @@ async function pushSchoolDelta() {
   let portalSlug = null;
   let schoolName = null;
   try {
+    const slugSetting = db.prepare("SELECT value FROM app_settings WHERE key = 'portal_slug'").get();
+    if (slugSetting?.value && slugSetting.value.trim() && slugSetting.value.trim() !== 'sch') {
+      portalSlug = slugSetting.value.trim().toLowerCase();
+    }
+  } catch (_) {}
+  try {
     const identRow = db.prepare("SELECT value FROM app_settings WHERE key = 'school_identity'").get();
     if (identRow?.value) {
       const parsed = JSON.parse(identRow.value);
-      if (parsed.portalSlug) portalSlug = parsed.portalSlug;
+      if (!portalSlug && parsed.portalSlug) portalSlug = parsed.portalSlug;
       if (parsed.name) schoolName = parsed.name;
     }
   } catch (_) {}
@@ -519,6 +526,9 @@ async function pullPendingSyncEvents() {
     throw new Error(json.error || `Sync pull failed with HTTP ${response.status}`);
   }
 
+  if (json.portal_slug) {
+    persistCanonicalPortalSlug(db, json.portal_slug);
+  }
   persistSyncedFeatureFlags(db, json.features, "pull");
 
   const events = json.events || [];
@@ -1553,11 +1563,12 @@ async function pullStaffGradesFromWebsite() {
     } catch (_) {}
   }
 
-  const url = `${websiteUrl}/api/sync/staff/pull?schoolCloudId=${encodeURIComponent(schoolId)}${portalSlug ? `&slug=${encodeURIComponent(portalSlug)}` : ""}${since ? `&since=${encodeURIComponent(since)}` : ""}`;
+  const buildPullUrl = (forceFullAtt = false) =>
+    `${websiteUrl}/api/sync/staff/pull?schoolCloudId=${encodeURIComponent(schoolId)}${portalSlug ? `&slug=${encodeURIComponent(portalSlug)}` : ""}${since && !forceFullAtt ? `&since=${encodeURIComponent(since)}` : ""}${forceFullAtt ? `&fullAttendance=1` : ""}`;
 
   try {
     const res = await cloudFetch(
-      url,
+      buildPullUrl(false),
       {
         headers: {
           "x-sync-token": syncToken,
@@ -1571,10 +1582,43 @@ async function pullStaffGradesFromWebsite() {
       console.warn(`[Sync Worker] pullStaffGradesFromWebsite HTTP ${res.status}: ${errText}`);
       return { ok: false, reason: `http_${res.status}` };
     }
-    const data = await res.json();
+    let data = await res.json();
     if (!data.ok) {
       console.warn("[Sync Worker] pullStaffGradesFromWebsite remote error:", data.error);
       return { ok: false, reason: data.error };
+    }
+
+    // Backfill full attendance history automatically if local DB holds fewer daily_attendance
+    // rows than cloud total (recovers historical rows missed by prior watermark/restores).
+    const cloudTotalAtt = Number(data.counts?.totalAttendance || 0);
+    if (since && cloudTotalAtt > 0) {
+      let localAttCount = 0;
+      try {
+        localAttCount = Number(db.prepare("SELECT COUNT(*) AS cnt FROM daily_attendance").get()?.cnt || 0);
+      } catch (_) {}
+      if (localAttCount < cloudTotalAtt && (!Array.isArray(data.attendance) || data.attendance.length < cloudTotalAtt)) {
+        try {
+          const fullRes = await cloudFetch(
+            buildPullUrl(true),
+            {
+              headers: {
+                "x-sync-token": syncToken,
+                "x-nexus-sync-token": syncToken,
+              },
+            },
+            { timeoutMs: 25000, maxAttempts: 2, label: "SyncWorker:StaffPullFullAtt" }
+          );
+          if (fullRes.ok) {
+            const fullData = await fullRes.json();
+            if (fullData?.ok && Array.isArray(fullData.attendance)) {
+              data = fullData;
+              console.log(`[Sync Worker] Backfilled full daily_attendance (${fullData.attendance.length}/${cloudTotalAtt} rows; local was ${localAttCount}).`);
+            }
+          }
+        } catch (backfillErr) {
+          console.warn("[Sync Worker] Full attendance backfill retry failed (non-fatal):", backfillErr.message);
+        }
+      }
     }
 
     return reconcileStaffPullData(db, data);
@@ -1584,6 +1628,44 @@ async function pullStaffGradesFromWebsite() {
   }
 }
 
+function persistCanonicalPortalSlug(db, rawSlug) {
+  const cleanSlug = String(rawSlug || '').toLowerCase().trim().replace(/[^a-z0-9-]/g, '');
+  if (!db || !cleanSlug || cleanSlug === 'sch') return null;
+
+  try {
+    const upsert = db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)");
+    upsert.run('portal_slug', cleanSlug);
+    upsert.run('school_slug', cleanSlug);
+  } catch (_) {}
+
+  try {
+    const idRow = db.prepare("SELECT value FROM app_settings WHERE key = 'school_identity'").get();
+    if (idRow?.value) {
+      const parsed = JSON.parse(idRow.value);
+      if (parsed.portalSlug !== cleanSlug) {
+        parsed.portalSlug = cleanSlug;
+        db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('school_identity', ?)")
+          .run(JSON.stringify(parsed));
+      }
+    }
+  } catch (_) {}
+
+  try {
+    const { app } = require('electron');
+    const fsMod = require('fs');
+    const idPath = path.join(app.getPath('userData'), 'identity.json');
+    if (fsMod.existsSync(idPath)) {
+      const parsed = JSON.parse(fsMod.readFileSync(idPath, 'utf8'));
+      if (parsed.portalSlug !== cleanSlug) {
+        parsed.portalSlug = cleanSlug;
+        fsMod.writeFileSync(idPath, JSON.stringify(parsed, null, 2));
+      }
+    }
+  } catch (_) {}
+
+  return cleanSlug;
+}
+
 /**
  * Reconciles /api/sync/staff/pull payload (grades, attendance, ILS PAC scores,
  * subjects, teachers, allocations, admins, domains, departments) into SQLite.
@@ -1591,6 +1673,10 @@ async function pullStaffGradesFromWebsite() {
 function reconcileStaffPullData(db, data) {
   if (!db || !data || !data.ok) {
     return { ok: false, reason: data?.error || "invalid_payload" };
+  }
+
+  if (data.slug) {
+    persistCanonicalPortalSlug(db, data.slug);
   }
 
     // ── 1. Reconcile student_records (grades with LWW & breakdown merging) ─
@@ -1739,12 +1825,7 @@ function reconcileStaffPullData(db, data) {
 
         syncStudentSummary = db.prepare(`
           INSERT INTO student_attendance (student_id, academic_session, term, total_days, days_attended)
-          SELECT student_id, academic_session, term,
-                 COUNT(*),
-                 SUM(CASE WHEN LOWER(TRIM(status)) IN ('present', 'late') THEN 1 ELSE 0 END)
-          FROM daily_attendance
-          WHERE student_id = ? AND academic_session = ? AND term = ?
-          GROUP BY student_id, academic_session, term
+          VALUES (?, ?, ?, ?, ?)
           ON CONFLICT(student_id, academic_session, term) DO UPDATE SET
             total_days = excluded.total_days,
             days_attended = excluded.days_attended
@@ -1765,9 +1846,14 @@ function reconcileStaffPullData(db, data) {
               const sess = a.academicSession || a.academic_session || termCfg.academic_session || '2026/2027';
               const trm = a.term || termCfg.term || 'First Term';
               const normStatus = normalizeAttendanceStatus(a.status, 'Absent');
+              const rawAttCls = (a.className || a.class_name || '').trim();
+              const rawAttArm = (a.classArm || a.class_arm || '').trim();
+              const fullAttClass = (rawAttCls && rawAttArm && !rawAttCls.toLowerCase().includes(rawAttArm.toLowerCase()))
+                ? `${rawAttCls} ${rawAttArm}`
+                : (rawAttCls || null);
               upsertAttendance.run(
                 sid,
-                a.className || a.class_name || null,
+                fullAttClass,
                 a.date,
                 normStatus,
                 sess,
@@ -1785,9 +1871,17 @@ function reconcileStaffPullData(db, data) {
             }
           }
           if (syncStudentSummary) {
+            const resolverCache = new Map();
             for (const key of touchedSummaries) {
               const [sid, sess, trm] = key.split('::');
-              try { syncStudentSummary.run(sid, sess, trm); } catch (_) {}
+              try {
+                const cacheKey = `${sess}::${trm}`;
+                if (!resolverCache.has(cacheKey)) {
+                  resolverCache.set(cacheKey, attendanceLib.createSchoolAttendanceResolver(db, sess, trm));
+                }
+                const att = resolverCache.get(cacheKey).getStudentAttendance(sid);
+                syncStudentSummary.run(sid, sess, trm, att.total_days, att.days_attended);
+              } catch (_) {}
             }
           }
         });
@@ -2052,7 +2146,7 @@ function reconcileStaffPullData(db, data) {
               );
 
               const hostClass = t.formClass || t.form_class;
-              if (cloudIsNewer && hostClass && upsertFormTeacher) {
+              if (hostClass && upsertFormTeacher) {
                 try {
                   upsertFormTeacher.run(hostClass, teacherId);
                 } catch (_) {}
@@ -2204,7 +2298,7 @@ function reconcileStaffPullData(db, data) {
               class_prefixes = excluded.class_prefixes,
               manager_title  = excluded.manager_title,
               manager_name   = excluded.manager_name,
-              sign_base64    = COALESCE(excluded.sign_base64, department_managers.sign_base64),
+              sign_base64    = excluded.sign_base64,
               grading_scale  = excluded.grading_scale,
               updated_at     = excluded.updated_at
           `);
@@ -2233,6 +2327,43 @@ function reconcileStaffPullData(db, data) {
         }
       } catch (deptErr) {
         console.warn('[Sync Worker] Failed to reconcile department_managers:', deptErr.message);
+      }
+    }
+
+    // ── 5d. Sync cloud stamp & theme branding into local school_identity ───
+    if (data.schoolConfig && typeof data.schoolConfig === 'object') {
+      try {
+        const idRow = db.prepare("SELECT value FROM app_settings WHERE key = 'school_identity'").get();
+        if (idRow?.value) {
+          const parsedId = JSON.parse(idRow.value);
+          let changed = false;
+          const sc = data.schoolConfig;
+          if (sc.stampStyle && parsedId.stampStyle !== sc.stampStyle) {
+            parsedId.stampStyle = sc.stampStyle;
+            changed = true;
+          }
+          if (sc.stampCustomColor !== undefined) {
+            const nextColor = sc.stampCustomColor || '';
+            if ((parsedId.stampCustomColor || '') !== nextColor) {
+              parsedId.stampCustomColor = nextColor;
+              changed = true;
+            }
+          }
+          if (sc.principalName && !parsedId.signature) {
+            parsedId.signature = sc.principalName;
+            changed = true;
+          }
+          if (sc.themePrimary && !parsedId.themePrimary) {
+            parsedId.themePrimary = sc.themePrimary;
+            changed = true;
+          }
+          if (changed) {
+            db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('school_identity', ?)")
+              .run(JSON.stringify(parsedId));
+          }
+        }
+      } catch (cfgErr) {
+        console.warn('[Sync Worker] Failed to reconcile schoolConfig identity:', cfgErr.message);
       }
     }
 
@@ -3397,6 +3528,9 @@ async function pullWebsiteBinding(force = false) {
   }
 
   if (boundData && boundData.websiteUrl) {
+    if (boundData.slug) {
+      persistCanonicalPortalSlug(db, boundData.slug);
+    }
     try {
       db.prepare(`
         INSERT OR REPLACE INTO app_settings (key, value)
@@ -3486,6 +3620,7 @@ module.exports = {
   requestCloudBotReset,
   checkCloudBotStatus,
   pullWebsiteBinding,
+  persistCanonicalPortalSlug,
   getSchoolId,
   registerReceiptSession,
 };
