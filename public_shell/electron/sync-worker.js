@@ -4,6 +4,7 @@ const { database, gradingConfigResolver } = require("@nexus/engine");
 const { getMatchableDigits } = require("./phone-utils");
 const { normalizeAttendanceStatus } = require("./attendance-monitoring");
 const attendanceLib = require("./src/lib/attendance");
+const gradingLib = require("./src/lib/grading");
 const path = require("path");
 const crypto = require("crypto");
 const { cloudFetch, downloadPhotoAsDataUri } = require("./cloud-http.js");
@@ -173,10 +174,15 @@ async function pushSchoolDelta() {
     `);
   } catch (_) {}
 
-  const termConfig = db.prepare("SELECT academic_session, term FROM school_term_config WHERE id = 1").get() || {
+  const termConfig = db.prepare("SELECT * FROM school_term_config WHERE id = 1").get() || {
     academic_session: "2026/2027",
     term: "First Term"
   };
+
+  let departmentManagers = [];
+  try {
+    departmentManagers = db.prepare("SELECT * FROM department_managers").all();
+  } catch (_) {}
 
   const students = db.prepare(`
     SELECT s.id, s.name, s.class_name, s.class_arm,
@@ -211,14 +217,61 @@ async function pushSchoolDelta() {
   `).all(termConfig.academic_session, termConfig.term, termConfig.academic_session, termConfig.term);
 
   const studentPayload = students.map((st) => {
-    // Query published result summary for active term
+    // Query published result summary for active term from real SQLite tables (only when published)
     let resultsSummary = [];
     try {
-      resultsSummary = db.prepare(`
-        SELECT subject, score, grade, remark
-        FROM results
-        WHERE student_id = ? AND academic_session = ? AND term = ?
-      `).all(st.id, termConfig.academic_session, termConfig.term);
+      const isPublished = db.prepare(`
+        SELECT 1 FROM published_results_cache
+        WHERE student_id = ?
+          AND LOWER(TRIM(COALESCE(academic_session, ''))) = LOWER(TRIM(?))
+          AND LOWER(TRIM(COALESCE(term, ''))) = LOWER(TRIM(?))
+        LIMIT 1
+      `).get(st.id, termConfig.academic_session, termConfig.term);
+
+      if (isPublished) {
+        const ilsRows = db.prepare(`
+          SELECT subject, AVG(score) AS avg_score, COUNT(*) AS pacs_completed
+          FROM ils_records
+          WHERE student_id = ? AND academic_session = ? AND term = ?
+          GROUP BY subject
+        `).all(st.id, termConfig.academic_session, termConfig.term);
+
+        if (ilsRows && ilsRows.length > 0) {
+          resultsSummary = ilsRows.map((r) => ({
+            subject: r.subject,
+            score: Math.round((Number(r.avg_score) || 0) * 10) / 10,
+            grade: `${Number(r.pacs_completed || 0)} PACs`,
+            remark: Number(r.pacs_completed || 0) > 0 ? "Completed" : "In Progress",
+          }));
+        } else {
+          const secCfg = gradingConfigResolver.resolveSectionResultConfig({
+            className: st.class_name,
+            departmentManagers,
+            termConfig,
+          });
+          const secScale = secCfg.scale && secCfg.scale.length ? secCfg.scale : gradingLib.defaultScale;
+          const recRows = db.prepare(`
+            SELECT subject, SUM(COALESCE(score, 0)) AS total_score
+            FROM student_records
+            WHERE student_id = ? AND academic_session = ? AND term = ?
+            GROUP BY subject
+          `).all(st.id, termConfig.academic_session, termConfig.term);
+
+          resultsSummary = (recRows || []).map((r) => {
+            const rawScore = Number(r.total_score || 0);
+            const basis = (secCfg.totalMaxScore > 0 && secCfg.totalMaxScore !== 100)
+              ? (rawScore / secCfg.totalMaxScore) * 100
+              : rawScore;
+            const gi = gradingLib.getGradeInfo(basis, secScale);
+            return {
+              subject: r.subject,
+              score: rawScore,
+              grade: gi.grade,
+              remark: gi.remark,
+            };
+          });
+        }
+      }
     } catch (_) {}
 
     // Query attendance summary for active term
