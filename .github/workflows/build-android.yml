@@ -32,7 +32,16 @@ jobs:
         with:
           java-version: '17'
           distribution: 'temurin'
-          cache: gradle
+
+      - name: Restore shared Gradle cache across release tags
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('public_shell/android/**/*.gradle*', 'public_shell/android/**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
 
       - name: Decode keystore from secret
         run: |
@@ -53,13 +62,23 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x public_shell/android/gradlew
 
-      - name: Build release APK
+      - name: Build release APK (with transient plugin retry)
         run: |
-          ./gradlew assembleRelease \
-            -PNEXUS_STORE_FILE=nexus-release.jks \
-            -PNEXUS_STORE_PASSWORD=${{ secrets.ANDROID_STORE_PASSWORD }} \
-            -PNEXUS_KEY_ALIAS=${{ secrets.ANDROID_KEY_ALIAS }} \
-            -PNEXUS_KEY_PASSWORD=${{ secrets.ANDROID_KEY_PASSWORD }}
+          for attempt in 1 2; do
+            echo "Gradle assembleRelease attempt ${attempt}/2..."
+            if ./gradlew assembleRelease \
+              -PNEXUS_STORE_FILE=nexus-release.jks \
+              -PNEXUS_STORE_PASSWORD=${{ secrets.ANDROID_STORE_PASSWORD }} \
+              -PNEXUS_KEY_ALIAS=${{ secrets.ANDROID_KEY_ALIAS }} \
+              -PNEXUS_KEY_PASSWORD=${{ secrets.ANDROID_KEY_PASSWORD }}; then
+              break
+            fi
+            if [ "$attempt" -eq 2 ]; then
+              exit 1
+            fi
+            echo "Transient Gradle failure; retrying in 10s..."
+            sleep 10
+          done
         working-directory: public_shell/android
 
       - name: Extract version and rename APK
