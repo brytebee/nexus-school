@@ -1872,27 +1872,67 @@ function reconcileStaffPullData(db, data) {
       }
     }
 
-    // ── 2. Reconcile daily_attendance (State Precedence Lattice) ────────────
+    // ── 2. Reconcile daily_attendance (LWW updated_at + State Precedence Lattice) ─
+    try { db.exec("ALTER TABLE daily_attendance ADD COLUMN updated_at TEXT DEFAULT NULL"); } catch (_) {}
+
+    // Idempotent local normalization: fix Sep–Dec 2026 rows mis-tagged 2025/2026
+    // while leaving historical (< 2026-08-01) attendance rows untouched.
+    try {
+      const normRes = db.prepare(`
+        UPDATE daily_attendance
+        SET academic_session = '2026/2027'
+        WHERE academic_session = '2025/2026'
+          AND date >= '2026-08-01'
+      `).run();
+      if (normRes?.changes > 0) {
+        console.log(`[Sync Worker] Normalized ${normRes.changes} local 2026 daily_attendance rows from 2025/2026 -> 2026/2027.`);
+        const termCfg = (() => {
+          try { return db.prepare('SELECT term FROM school_term_config WHERE id = 1').get() || {}; }
+          catch (_) { return {}; }
+        })();
+        const activeTerm = String(termCfg.term || 'First Term').trim();
+        const affectedRows = db.prepare(`
+          SELECT DISTINCT student_id FROM student_attendance WHERE academic_session = '2026/2027' AND term = ?
+        `).all(activeTerm);
+        if (affectedRows.length > 0 && attendanceLib?.createSchoolAttendanceResolver) {
+          const resolver = attendanceLib.createSchoolAttendanceResolver(db, '2026/2027', activeTerm);
+          const updateSummary = db.prepare(`
+            UPDATE student_attendance SET total_days = ?, days_attended = ?
+            WHERE student_id = ? AND academic_session = '2026/2027' AND term = ?
+          `);
+          for (const row of affectedRows) {
+            const att = resolver.getStudentAttendance(row.student_id);
+            updateSummary.run(att.total_days, att.days_attended, row.student_id, activeTerm);
+          }
+        }
+      }
+    } catch (_) {}
+
     if (Array.isArray(data.attendance) && data.attendance.length > 0) {
-      let upsertAttendance;
+      let selectExistingAtt;
+      let insertAtt;
+      let updateAtt;
       let syncStudentSummary;
       try {
-        upsertAttendance = db.prepare(`
+        selectExistingAtt = db.prepare(`
+          SELECT status, class_name, academic_session, term, recorded_by_teacher_id, updated_at
+          FROM daily_attendance
+          WHERE student_id = ? AND date = ?
+        `);
+        insertAtt = db.prepare(`
           INSERT INTO daily_attendance
-            (student_id, class_name, date, status, academic_session, term, recorded_by_teacher_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(student_id, date)
-          DO UPDATE SET
-            status                  = CASE
-                                        -- State Precedence: Excused > Late > Present > Absent
-                                        WHEN LOWER(TRIM(status)) = 'excused' AND LOWER(TRIM(excluded.status)) != 'excused' THEN 'Excused'
-                                        WHEN LOWER(TRIM(status)) = 'late' AND LOWER(TRIM(excluded.status)) = 'present' THEN 'Late'
-                                        ELSE excluded.status
-                                      END,
-            class_name              = COALESCE(excluded.class_name, class_name),
-            academic_session        = CASE WHEN academic_session IS NULL OR TRIM(academic_session) = '' THEN COALESCE(excluded.academic_session, academic_session) ELSE academic_session END,
-            term                    = CASE WHEN term IS NULL OR TRIM(term) = '' THEN COALESCE(excluded.term, term) ELSE term END,
-            recorded_by_teacher_id  = CASE WHEN excluded.recorded_by_teacher_id IS NOT NULL THEN excluded.recorded_by_teacher_id ELSE recorded_by_teacher_id END
+            (student_id, class_name, date, status, academic_session, term, recorded_by_teacher_id, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        updateAtt = db.prepare(`
+          UPDATE daily_attendance
+          SET status = ?,
+              class_name = COALESCE(?, class_name),
+              academic_session = ?,
+              term = ?,
+              recorded_by_teacher_id = COALESCE(?, recorded_by_teacher_id),
+              updated_at = COALESCE(?, updated_at)
+          WHERE student_id = ? AND date = ?
         `);
 
         syncStudentSummary = db.prepare(`
@@ -1904,7 +1944,7 @@ function reconcileStaffPullData(db, data) {
         `);
       } catch (_) {}
 
-      if (upsertAttendance) {
+      if (selectExistingAtt && insertAtt && updateAtt) {
         const termCfg = (() => {
           try { return db.prepare('SELECT academic_session, term FROM school_term_config WHERE id = 1').get() || {}; }
           catch (_) { return {}; }
@@ -1915,24 +1955,68 @@ function reconcileStaffPullData(db, data) {
           for (const a of rows) {
             try {
               const sid = a.studentId || a.student_id;
-              const sess = a.academicSession || a.academic_session || termCfg.academic_session || '2026/2027';
-              const trm = a.term || termCfg.term || 'First Term';
+              if (!sid || !a.date) continue;
+
+              const sess = String(a.academicSession || a.academic_session || termCfg.academic_session || '2026/2027').trim();
+              const trm = String(a.term || termCfg.term || 'First Term').trim();
               const normStatus = normalizeAttendanceStatus(a.status, 'Absent');
               const rawAttCls = (a.className || a.class_name || '').trim();
               const rawAttArm = (a.classArm || a.class_arm || '').trim();
               const fullAttClass = (rawAttCls && rawAttArm && !rawAttCls.toLowerCase().includes(rawAttArm.toLowerCase()))
                 ? `${rawAttCls} ${rawAttArm}`
                 : (rawAttCls || null);
-              upsertAttendance.run(
-                sid,
+              const marker = a.teacherId || a.recorded_by_teacher_id || a.markedBy || null;
+              const incomingUpdatedAt = a.updatedAt || a.updated_at || null;
+              const inMs = parseUtcMs(incomingUpdatedAt);
+
+              const existing = selectExistingAtt.get(sid, a.date);
+              if (!existing) {
+                insertAtt.run(
+                  sid,
+                  fullAttClass || '',
+                  a.date,
+                  normStatus,
+                  sess,
+                  trm,
+                  marker,
+                  !Number.isNaN(inMs) ? new Date(inMs).toISOString() : null
+                );
+                if (sess && trm) touchedSummaries.add(`${sid}::${sess}::${trm}`);
+                continue;
+              }
+
+              const exMs = parseUtcMs(existing.updated_at);
+              const incomingStrictlyNewer = !Number.isNaN(inMs) && !Number.isNaN(exMs) && inMs > exMs;
+              const legacyLocal = !existing.updated_at || Number.isNaN(exMs);
+
+              // Shield newer/equal timestamped local edits from stale cloud rows
+              if (!legacyLocal && (Number.isNaN(inMs) || inMs <= exMs)) {
+                continue;
+              }
+
+              // State Precedence (Excused > Late > Present > Absent) protects concurrent edits
+              // on untimestamped local rows, while explicitly newer cloud timestamps win directly.
+              const exLower = String(existing.status || '').trim().toLowerCase();
+              const inLower = normStatus.toLowerCase();
+              const isDowngrade =
+                (exLower === 'excused' && inLower !== 'excused') ||
+                (exLower === 'late' && inLower === 'present');
+              const nextStatus = (!incomingStrictlyNewer && isDowngrade) ? existing.status : normStatus;
+              const nextSess = sess || existing.academic_session || '2026/2027';
+              const nextTerm = trm || existing.term || 'First Term';
+              const nextUpdatedAt = !Number.isNaN(inMs) ? new Date(inMs).toISOString() : existing.updated_at;
+
+              updateAtt.run(
+                nextStatus,
                 fullAttClass,
-                a.date,
-                normStatus,
-                sess,
-                trm,
-                a.teacherId || a.recorded_by_teacher_id || a.markedBy || null
+                nextSess,
+                nextTerm,
+                marker,
+                nextUpdatedAt,
+                sid,
+                a.date
               );
-              if (sid && sess && trm) touchedSummaries.add(`${sid}::${sess}::${trm}`);
+              if (nextSess && nextTerm) touchedSummaries.add(`${sid}::${nextSess}::${nextTerm}`);
             } catch (attErr) {
               const sid = a.studentId || a.student_id || 'unknown';
               console.warn(`[Sync Worker] Skipped pulled daily_attendance for student ${sid}: ${attErr.message}`);
