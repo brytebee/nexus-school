@@ -1103,6 +1103,42 @@ function getMaxRecordUpdatedAtIso(rows, fallbackIso = null) {
   return Number.isNaN(maxMs) ? null : new Date(maxMs).toISOString();
 }
 
+function matchesTombstoneClassFilter(className, classArm, classNames, classPrefixes) {
+  const names = Array.isArray(classNames)
+    ? classNames.map((c) => String(c || '').trim().toLowerCase()).filter(Boolean)
+    : [];
+  const prefixes = Array.isArray(classPrefixes)
+    ? classPrefixes.map((p) => String(p || '').trim().toLowerCase()).filter(Boolean)
+    : [];
+
+  if (names.length === 0 && prefixes.length === 0) return true;
+
+  const base = String(className || '').trim().toLowerCase();
+  const arm = String(classArm || '').trim().toLowerCase();
+  const composite = arm && !base.includes(arm) ? `${base} ${arm}`.trim() : base;
+  if (!base) return false;
+
+  for (const name of names) {
+    if (name === '*' || base === name || composite === name || composite.startsWith(`${name} `)) {
+      return true;
+    }
+  }
+  for (const prefix of prefixes) {
+    if (prefix === '*' || base === prefix || base.startsWith(`${prefix} `) || composite.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isRecordAtOrBeforeTombstone(recordTs, deletedAtMs) {
+  if (Number.isNaN(deletedAtMs)) return false;
+  if (!recordTs) return true;
+  const localMs = parseUtcMs(recordTs);
+  if (Number.isNaN(localMs)) return true;
+  return localMs <= deletedAtMs;
+}
+
 /**
  * 2c. Outbound Push Classes to Website: Pushes authoritative class hierarchy and arms
  * to the connected school website so public applicants choose from exact school classes.
@@ -2531,6 +2567,130 @@ function reconcileStaffPullData(db, data) {
         }
       } catch (cfgErr) {
         console.warn('[Sync Worker] Failed to reconcile schoolConfig identity:', cfgErr.message);
+      }
+    }
+
+    // ── 5e. Apply Cloud-to-Desktop Deletion Tombstones (LWW) ───────────────
+    if (Array.isArray(data.gradeDeletions) && data.gradeDeletions.length > 0) {
+      try {
+        const selStd = db.prepare(`
+          SELECT timestamp FROM student_records
+          WHERE student_id = ? AND LOWER(TRIM(subject)) = LOWER(TRIM(?)) AND LOWER(TRIM(assessment)) = LOWER(TRIM(?))
+            AND LOWER(TRIM(academic_session)) = LOWER(TRIM(?)) AND LOWER(TRIM(term)) = LOWER(TRIM(?))
+        `);
+        const delStd = db.prepare(`
+          DELETE FROM student_records
+          WHERE student_id = ? AND LOWER(TRIM(subject)) = LOWER(TRIM(?)) AND LOWER(TRIM(assessment)) = LOWER(TRIM(?))
+            AND LOWER(TRIM(academic_session)) = LOWER(TRIM(?)) AND LOWER(TRIM(term)) = LOWER(TRIM(?))
+        `);
+        const selIls = db.prepare(`
+          SELECT created_at FROM ils_records
+          WHERE student_id = ? AND LOWER(TRIM(subject)) = LOWER(TRIM(?)) AND pack_number = ?
+            AND LOWER(TRIM(academic_session)) = LOWER(TRIM(?)) AND LOWER(TRIM(term)) = LOWER(TRIM(?))
+        `);
+        const delIls = db.prepare(`
+          DELETE FROM ils_records
+          WHERE student_id = ? AND LOWER(TRIM(subject)) = LOWER(TRIM(?)) AND pack_number = ?
+            AND LOWER(TRIM(academic_session)) = LOWER(TRIM(?)) AND LOWER(TRIM(term)) = LOWER(TRIM(?))
+        `);
+
+        db.transaction(() => {
+          for (const gd of data.gradeDeletions) {
+            const deletedAtMs = parseUtcMs(gd?.deletedAt);
+            if (!gd?.studentId || !gd?.subject || !gd?.assessment || Number.isNaN(deletedAtMs)) continue;
+            const sess = String(gd.academicSession || '2026/2027').trim();
+            const trm = String(gd.term || 'First Term').trim();
+            const row = selStd.get(gd.studentId, gd.subject, gd.assessment, sess, trm);
+            if (row && isRecordAtOrBeforeTombstone(row.timestamp, deletedAtMs)) {
+              delStd.run(gd.studentId, gd.subject, gd.assessment, sess, trm);
+            }
+            const pacMatch = String(gd.assessment).match(/^PAC\s+(\d+)$/i);
+            if (pacMatch) {
+              const packNum = Number(pacMatch[1]);
+              const ilsRow = selIls.get(gd.studentId, gd.subject, packNum, sess, trm);
+              if (ilsRow && isRecordAtOrBeforeTombstone(ilsRow.created_at, deletedAtMs)) {
+                delIls.run(gd.studentId, gd.subject, packNum, sess, trm);
+              }
+            }
+          }
+        })();
+      } catch (gdErr) {
+        console.warn('[Sync Worker] Failed to apply gradeDeletions:', gdErr.message);
+      }
+    }
+
+    if (Array.isArray(data.subjectDeletions) && data.subjectDeletions.length > 0) {
+      try {
+        const selBySubject = db.prepare(`
+          SELECT sr.rowid AS row_id, sr.student_id, sr.academic_session, sr.term, sr.timestamp,
+                 s.class_name, s.class_arm
+          FROM student_records sr
+          LEFT JOIN students s ON s.id = sr.student_id
+          WHERE LOWER(TRIM(sr.subject)) = LOWER(TRIM(?))
+        `);
+        const delStdByRowId = db.prepare(`DELETE FROM student_records WHERE rowid = ?`);
+
+        const selIlsBySubject = db.prepare(`
+          SELECT ir.id, ir.student_id, ir.academic_session, ir.term, ir.created_at,
+                 s.class_name, s.class_arm
+          FROM ils_records ir
+          LEFT JOIN students s ON s.id = ir.student_id
+          WHERE LOWER(TRIM(ir.subject)) = LOWER(TRIM(?))
+        `);
+        const delIlsById = db.prepare(`DELETE FROM ils_records WHERE id = ?`);
+
+        const selAllocsBySubject = db.prepare(`
+          SELECT id, class_name FROM teacher_allocations WHERE LOWER(TRIM(subject)) = LOWER(TRIM(?))
+        `);
+        const delAllocById = db.prepare(`DELETE FROM teacher_allocations WHERE id = ?`);
+
+        let subjRecordsDeleted = 0;
+        let subjAllocsDeleted = 0;
+
+        db.transaction(() => {
+          for (const sd of data.subjectDeletions) {
+            const subj = String(sd?.subject || '').trim();
+            const deletedAtMs = parseUtcMs(sd?.deletedAt);
+            if (!subj || Number.isNaN(deletedAtMs)) continue;
+
+            const classNames = Array.isArray(sd.classNames) ? sd.classNames : [];
+            const classPrefixes = Array.isArray(sd.classPrefixes) ? sd.classPrefixes : [];
+            const filterSess = String(sd.academicSession || '*').trim();
+            const filterTerm = String(sd.term || '*').trim();
+
+            for (const row of selBySubject.all(subj)) {
+              if (filterSess !== '*' && String(row.academic_session || '').trim().toLowerCase() !== filterSess.toLowerCase()) continue;
+              if (filterTerm !== '*' && String(row.term || '').trim().toLowerCase() !== filterTerm.toLowerCase()) continue;
+              if (!matchesTombstoneClassFilter(row.class_name, row.class_arm, classNames, classPrefixes)) continue;
+              if (!isRecordAtOrBeforeTombstone(row.timestamp, deletedAtMs)) continue;
+              delStdByRowId.run(row.row_id);
+              subjRecordsDeleted++;
+            }
+
+            for (const row of selIlsBySubject.all(subj)) {
+              if (filterSess !== '*' && String(row.academic_session || '').trim().toLowerCase() !== filterSess.toLowerCase()) continue;
+              if (filterTerm !== '*' && String(row.term || '').trim().toLowerCase() !== filterTerm.toLowerCase()) continue;
+              if (!matchesTombstoneClassFilter(row.class_name, row.class_arm, classNames, classPrefixes)) continue;
+              if (!isRecordAtOrBeforeTombstone(row.created_at, deletedAtMs)) continue;
+              delIlsById.run(row.id);
+              subjRecordsDeleted++;
+            }
+
+            if (sd.cleanAllocations !== false) {
+              for (const alloc of selAllocsBySubject.all(subj)) {
+                if (!matchesTombstoneClassFilter(alloc.class_name, '', classNames, classPrefixes)) continue;
+                delAllocById.run(alloc.id);
+                subjAllocsDeleted++;
+              }
+            }
+          }
+        })();
+
+        if (subjRecordsDeleted > 0 || subjAllocsDeleted > 0) {
+          console.log(`[Sync Worker] Applied subjectDeletions: removed ${subjRecordsDeleted} grade row(s) and ${subjAllocsDeleted} allocation(s).`);
+        }
+      } catch (sdErr) {
+        console.warn('[Sync Worker] Failed to apply subjectDeletions:', sdErr.message);
       }
     }
 
