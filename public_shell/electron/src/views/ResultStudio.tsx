@@ -723,7 +723,10 @@ export function ResultStudio() {
       if (res?.ok) {
         const notes: string[] = [];
         if (res.skippedNoPhone > 0) notes.push(`${res.skippedNoPhone} skipped — no parent phone`);
-        if (res.skipped > 0) notes.push(`${res.skipped} failed`);
+        if (res.skipped > 0) {
+          const reason = res.lastError ? `: ${res.lastError}` : "";
+          notes.push(`${res.skipped} failed${reason} — uncheck Force re-compile and click Publish again to resume remaining`);
+        }
         const suffix = notes.length > 0 ? ` (${notes.join(' · ')})` : "";
         setPublishStatus("✅ Published " + (res.published || 0) + " results successfully!" + suffix);
       } else {

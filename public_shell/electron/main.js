@@ -9758,7 +9758,7 @@ ipcMain.handle("results:publish", async (event, { term, academicSession, student
     }
     event.sender.send("publish:progress", { stage: "generating", message: "Stage 1/2: Preparing result PDFs & save-points…" });
 
-    const { results, parentMap, skipped, skippedNoPhone = 0, total, cachedCount = 0, lastError = null } =
+    const { results, parentMap, skipped, skippedNoPhone = 0, total, cachedCount = 0, lastError = null, failedStudents = [] } =
       await resultDispatcher.compileBatchAndUpload(
         db,
         term,
@@ -9834,6 +9834,8 @@ ipcMain.handle("results:publish", async (event, { term, academicSession, student
       skipped,
       skippedNoPhone,
       total,
+      lastError,
+      failedStudents: failedStudents.slice(0, 20),
       publishedTerms: data.publishedTerms,
     };
   } catch (err) {
