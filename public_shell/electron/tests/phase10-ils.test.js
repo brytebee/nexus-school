@@ -222,11 +222,12 @@ describe('Phase 10 — generateILSHTMLPages output contracts', () => {
     expect(html).toContain('>17<');
   });
 
-  it('18. ILS report page shows Completion Rate', () => {
+  it('18. ILS report page omits Completion Rate & Completion % and renders Average instead', () => {
     const html = generateILSHTMLPages(makePayload());
-    expect(html).toContain('Completion Rate');
-    // 17 out of 20 packs = 85%
-    expect(html).toContain('85%');
+    expect(html).not.toContain('Completion Rate');
+    expect(html).not.toContain('Completion:');
+    expect(html).toContain('Average');
+    expect(html).toContain('88.8%');
   });
 
   it('19. ILS report does not include grade columns (A1, B2, etc.)', () => {

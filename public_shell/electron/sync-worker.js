@@ -1090,6 +1090,19 @@ function getMaxDeptUpdatedAtIso(deptRows) {
   return Number.isNaN(maxMs) ? null : new Date(maxMs).toISOString();
 }
 
+function getMaxRecordUpdatedAtIso(rows, fallbackIso = null) {
+  let maxMs = parseUtcMs(fallbackIso);
+  if (Array.isArray(rows)) {
+    for (const row of rows) {
+      const ms = parseUtcMs(row?.updated_at || row?.updatedAt || row?.created_at || row?.createdAt);
+      if (!Number.isNaN(ms) && (Number.isNaN(maxMs) || ms > maxMs)) {
+        maxMs = ms;
+      }
+    }
+  }
+  return Number.isNaN(maxMs) ? null : new Date(maxMs).toISOString();
+}
+
 /**
  * 2c. Outbound Push Classes to Website: Pushes authoritative class hierarchy and arms
  * to the connected school website so public applicants choose from exact school classes.
@@ -1182,6 +1195,12 @@ async function pushClassesToWebsite() {
       departmentsUpdatedAt = getMaxDeptUpdatedAtIso(deptMgrs);
     } catch (_) {}
 
+    let classesUpdatedAt = null;
+    try {
+      const clsWmRow = db.prepare("SELECT value FROM app_settings WHERE key = 'last_classes_updated_at'").get();
+      classesUpdatedAt = getMaxRecordUpdatedAtIso(configs, clsWmRow?.value || null);
+    } catch (_) {}
+
     let globalGradingConfig = null;
     let activeTermConfig = { academic_session: "2026/2027", term: "First Term" };
     try {
@@ -1203,6 +1222,12 @@ async function pushClassesToWebsite() {
           attendanceWeight: eff.attendanceWeight,
         };
       }
+    } catch (_) {}
+
+    let rosterWatermark = null;
+    try {
+      const pullWmRow = db.prepare("SELECT value FROM app_settings WHERE key = 'last_cloud_grades_pull_at'").get();
+      if (pullWmRow?.value) rosterWatermark = pullWmRow.value;
     } catch (_) {}
 
     let portalSlug = "";
@@ -1230,6 +1255,7 @@ async function pushClassesToWebsite() {
         portal_slug: portalSlug,
         hierarchy: hierarchyPayload,
         fullList: flatList,
+        ...(classesUpdatedAt ? { classesUpdatedAt } : {}),
         departmentManagers: deptMgrs,
         ...(departmentsUpdatedAt ? { departmentsUpdatedAt } : {}),
         globalGradingConfig,
@@ -1282,6 +1308,7 @@ async function pushStaffRosterToWebsite(options = {}) {
 
   try {
     // 1. Gather teachers
+    try { db.exec("ALTER TABLE teachers ADD COLUMN updated_at TEXT DEFAULT NULL"); } catch (_) {}
     let teachers = [];
     try {
       teachers = db.prepare(`
@@ -1293,7 +1320,11 @@ async function pushStaffRosterToWebsite(options = {}) {
       `).all();
     } catch (_) {
       try {
-        teachers = db.prepare("SELECT id, name, email, phone, password_hash, is_active FROM teachers").all();
+        teachers = db.prepare(`
+          SELECT t.id, t.name, t.email, t.phone, t.password_hash, COALESCE(t.is_active, 1) as is_active,
+                 (SELECT GROUP_CONCAT(f.class_name, ', ') FROM form_teachers f WHERE f.teacher_id = t.id) as form_class
+          FROM teachers t
+        `).all();
       } catch (_) {}
     }
 
@@ -1303,7 +1334,8 @@ async function pushStaffRosterToWebsite(options = {}) {
       allocations = db.prepare("SELECT teacher_id, class_name, subject FROM teacher_allocations").all();
     } catch (_) {}
 
-    // 3. Gather active and soft-deactivated students
+    // 3. Gather active and soft-deactivated students (with updated_at for LWW)
+    try { db.exec("ALTER TABLE students ADD COLUMN updated_at TEXT DEFAULT NULL"); } catch (_) {}
     let students = [];
     let deactivatedStudentIds = [];
     try {
@@ -1311,14 +1343,26 @@ async function pushStaffRosterToWebsite(options = {}) {
         SELECT id, name, class_name,
                COALESCE(class_arm, '') as class_arm,
                COALESCE(admission_no, '') as admission_no,
-               COALESCE(is_active, 1) as is_active
+               COALESCE(is_active, 1) as is_active,
+               COALESCE(updated_at, '') as updated_at
         FROM students
         WHERE is_active = 1
       `).all();
       deactivatedStudentIds = db.prepare(`
         SELECT id FROM students WHERE COALESCE(is_active, 1) = 0
       `).all().map(r => r.id).filter(Boolean);
-    } catch (_) {}
+    } catch (_) {
+      try {
+        students = db.prepare(`
+          SELECT id, name, class_name,
+                 COALESCE(class_arm, '') as class_arm,
+                 COALESCE(admission_no, '') as admission_no,
+                 COALESCE(is_active, 1) as is_active
+          FROM students
+          WHERE is_active = 1
+        `).all();
+      } catch (_) {}
+    }
 
     // 4. Gather custom subjects with grading_scope
     let customSubjects = [];
@@ -1393,25 +1437,47 @@ async function pushStaffRosterToWebsite(options = {}) {
     } catch (_) {}
 
     // 6. Gather desktop attendance (daily_attendance + subject_attendance + scope for cloud portal visibility)
+    try { db.exec("ALTER TABLE daily_attendance ADD COLUMN updated_at TEXT DEFAULT NULL"); } catch (_) {}
     let attendance = [];
     try {
       attendance = db.prepare(`
-        SELECT student_id, class_name, date, status, academic_session, term, recorded_by_teacher_id
+        SELECT student_id, class_name, date, status, academic_session, term, recorded_by_teacher_id,
+               COALESCE(updated_at, created_at, '') as updated_at
         FROM daily_attendance
         ORDER BY date DESC
         LIMIT 500
       `).all();
-    } catch (_) {}
+    } catch (_) {
+      try {
+        attendance = db.prepare(`
+          SELECT student_id, class_name, date, status, academic_session, term, recorded_by_teacher_id
+          FROM daily_attendance
+          ORDER BY date DESC
+          LIMIT 500
+        `).all();
+      } catch (_) {}
+    }
 
+    try { db.exec("ALTER TABLE subject_attendance ADD COLUMN updated_at TEXT DEFAULT NULL"); } catch (_) {}
     let subjectAttendance = [];
     try {
       subjectAttendance = db.prepare(`
-        SELECT student_id, subject_name, class_name, date, status, marked_by
+        SELECT student_id, subject_name, class_name, date, status, marked_by,
+               COALESCE(updated_at, '') as updated_at
         FROM subject_attendance
         ORDER BY date DESC
         LIMIT 1000
       `).all();
-    } catch (_) {}
+    } catch (_) {
+      try {
+        subjectAttendance = db.prepare(`
+          SELECT student_id, subject_name, class_name, date, status, marked_by
+          FROM subject_attendance
+          ORDER BY date DESC
+          LIMIT 1000
+        `).all();
+      } catch (_) {}
+    }
 
     let attendanceScope = "form_class_only";
     try {
@@ -1431,6 +1497,12 @@ async function pushStaffRosterToWebsite(options = {}) {
     if (!force && !hasExplicitPurge && teachers.length === 0 && students.length === 0 && deactivatedStudentIds.length === 0 && grades.length === 0 && ilsGrades.length === 0 && gradeAuditLogs.length === 0) {
       return { ok: true, skipped: true, reason: "no_staff_or_students" };
     }
+
+    let rosterWatermark = null;
+    try {
+      const pullWmRow = db.prepare("SELECT value FROM app_settings WHERE key = 'last_cloud_grades_pull_at'").get();
+      if (pullWmRow?.value) rosterWatermark = pullWmRow.value;
+    } catch (_) {}
 
     let portalSlug = "";
     try {
@@ -1456,6 +1528,7 @@ async function pushStaffRosterToWebsite(options = {}) {
         slug: portalSlug,
         portal_slug: portalSlug,
         attendanceScope,
+        ...(rosterWatermark ? { rosterWatermark } : {}),
         academicSession: activeTermConfig.academic_session,
         termName: activeTermConfig.term,
         fullTeacherRoster: true,
@@ -2054,6 +2127,9 @@ function reconcileStaffPullData(db, data) {
       db.prepare('SELECT hierarchy_class FROM class_configs').all().map(r => r.hierarchy_class)
     );
 
+    // Ensure teachers.updated_at exists before reconciling timestamps & signatures
+    try { db.exec("ALTER TABLE teachers ADD COLUMN updated_at TEXT DEFAULT NULL"); } catch (_) {}
+
     // Snapshot local teacher timestamps and allocation counts BEFORE updating teachers
     // so stale cloud allocations never wipe newer local Desktop edits.
     const localTeacherTsMap = new Map();
@@ -2101,7 +2177,13 @@ function reconcileStaffPullData(db, data) {
               ELSE teachers.is_active
             END,
             password_hash = CASE WHEN excluded.password_hash IS NOT NULL THEN excluded.password_hash ELSE teachers.password_hash END,
-            signature = CASE WHEN excluded.signature IS NOT NULL THEN excluded.signature ELSE teachers.signature END,
+            signature = CASE
+              WHEN excluded.updated_at IS NOT NULL AND (teachers.updated_at IS NULL OR teachers.updated_at = '' OR excluded.updated_at > teachers.updated_at)
+                THEN excluded.signature
+              WHEN excluded.signature IS NOT NULL
+                THEN excluded.signature
+              ELSE teachers.signature
+            END,
             updated_at = CASE
               WHEN excluded.updated_at IS NOT NULL AND (teachers.updated_at IS NULL OR teachers.updated_at = '' OR excluded.updated_at > teachers.updated_at)
                 THEN excluded.updated_at
@@ -2818,6 +2900,7 @@ async function gatherSyncPackage() {
               : true,
           instructions: r.instructions || '',
           subjectQuotas,
+          ...(r.updated_at || r.created_at ? { updatedAt: r.updated_at || r.created_at } : {}),
         };
       });
     }
@@ -2880,6 +2963,7 @@ async function gatherSyncPackage() {
           packId: b.pack_id || `local_bank_${b.id}`,
           questionCount: questions.length,
           questions,
+          ...(b.updated_at || b.created_at ? { updatedAt: b.updated_at || b.created_at } : {}),
         };
       });
     }
@@ -2936,6 +3020,14 @@ async function gatherSyncPackage() {
     }
   } catch (_) {}
 
+  let syncPackageClassesUpdatedAt = null;
+  try {
+    const clsWmRow = db.prepare("SELECT value FROM app_settings WHERE key = 'last_classes_updated_at'").get();
+    if (clsWmRow?.value) syncPackageClassesUpdatedAt = clsWmRow.value;
+    const cfgRows = db.prepare("SELECT * FROM class_configs").all() || [];
+    syncPackageClassesUpdatedAt = getMaxRecordUpdatedAtIso(cfgRows, syncPackageClassesUpdatedAt);
+  } catch (_) {}
+
   return {
     ok: true,
     schoolCloudId: schoolId,
@@ -2944,6 +3036,7 @@ async function gatherSyncPackage() {
       classes: {
         hierarchy: hierarchyPayload,
         fullList: flatList,
+        ...(syncPackageClassesUpdatedAt ? { updatedAt: syncPackageClassesUpdatedAt } : {}),
         defaultAssessmentComponents: globalGradingConfig?.components || undefined,
         globalGradingConfig,
       },
