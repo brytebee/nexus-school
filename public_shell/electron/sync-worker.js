@@ -184,6 +184,12 @@ async function pushSchoolDelta() {
     departmentManagers = db.prepare("SELECT * FROM department_managers").all();
   } catch (_) {}
 
+  const attendanceResolver = attendanceLib.createSchoolAttendanceResolver(
+    db,
+    termConfig.academic_session,
+    termConfig.term
+  );
+
   const students = db.prepare(`
     SELECT s.id, s.name, s.class_name, s.class_arm,
            COALESCE(s.admission_no, '') as admission_no,
@@ -274,8 +280,15 @@ async function pushSchoolDelta() {
       }
     } catch (_) {}
 
-    // Query attendance summary for active term
-    let attendanceStats = { present: 0, total: 0, absent_dates: [] };
+    // Query attendance summary for active term using unified global school-open denominator
+    const resolvedAtt = attendanceResolver.getStudentAttendance(st.id);
+    const globalTotalDays = Number(resolvedAtt?.total_days || 0);
+    let attendanceStats = {
+      present: Number(resolvedAtt?.days_attended || 0),
+      total: globalTotalDays,
+      global_total: globalTotalDays,
+      absent_dates: [],
+    };
     try {
       let attRows = db.prepare(`
         SELECT date, status
@@ -294,36 +307,22 @@ async function pushSchoolDelta() {
         `).all(st.id, termConfig.academic_session, termConfig.term);
       }
 
-      // Fallback to student_attendance summary table if roll-call daily_attendance is empty
-      if (!attRows || attRows.length === 0) {
-        try {
-          const saRow = db.prepare(`
-            SELECT days_attended, total_days
-            FROM student_attendance
-            WHERE student_id = ?
-              AND LOWER(TRIM(COALESCE(academic_session, ''))) = LOWER(TRIM(?))
-              AND LOWER(TRIM(COALESCE(term, ''))) = LOWER(TRIM(?))
-          `).get(st.id, termConfig.academic_session, termConfig.term);
-          if (saRow && Number(saRow.total_days || 0) > 0) {
-            attendanceStats = {
-              present: Number(saRow.days_attended || 0),
-              total: Number(saRow.total_days || 0),
-              absent_dates: []
-            };
-          }
-        } catch (_) {}
-      }
-
       if (attRows && attRows.length > 0) {
-        const total = attRows.length;
-        const present = attRows.filter(r => {
-          const s = String(r.status || "").trim().toLowerCase();
-          return s === "present" || s === "late";
-        }).length;
+        const present = globalTotalDays > 0
+          ? Number(resolvedAtt?.days_attended || 0)
+          : attRows.filter(r => {
+              const s = String(r.status || "").trim().toLowerCase();
+              return s === "present" || s === "late";
+            }).length;
         const absentDates = attRows
           .filter(r => String(r.status || "").trim().toLowerCase() === "absent")
           .map(r => r.date);
-        attendanceStats = { present, total, absent_dates: absentDates };
+        attendanceStats = {
+          present,
+          total: globalTotalDays > 0 ? globalTotalDays : attRows.length,
+          global_total: globalTotalDays > 0 ? globalTotalDays : attRows.length,
+          absent_dates: absentDates,
+        };
       }
     } catch (_) {}
 
