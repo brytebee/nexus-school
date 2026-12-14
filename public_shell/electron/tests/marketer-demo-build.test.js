@@ -6,11 +6,8 @@ import { createRequire } from 'module';
 
 const require = createRequire(import.meta.url);
 const Database = require('better-sqlite3');
-const demoConfig = require('../../../private_engine/src/demo-config');
-const reports = require('../../../private_engine/src/report-compiler');
-const { validateClassArmRef } = require('../../../private_engine/src/classArmValidator');
-const database = require('../../../private_engine/src/database');
-const server = require('../../../private_engine/src/server');
+const { demoConfig, reports, classArmValidator, database, server } = require('@nexus/engine');
+const { validateClassArmRef } = classArmValidator;
 const { generateReceiptPdf } = require('../receipt-generator');
 
 const {
