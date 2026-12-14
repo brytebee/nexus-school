@@ -14,6 +14,24 @@ interface CSVRowNorm {
   to: string;
 }
 
+interface DemoCapSkippedRow {
+  rowIndex: number;
+  id: string;
+  label: string;
+}
+
+interface DemoCapInfo {
+  entity: 'students' | 'teachers';
+  cap: number;
+  currentCount: number;
+  remainingSlots: number;
+  willImportCount: number;
+  willUpdateCount: number;
+  willInsertCount: number;
+  skippedCount: number;
+  skippedRows: DemoCapSkippedRow[];
+}
+
 interface CSVReviewModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -21,6 +39,7 @@ interface CSVReviewModalProps {
     cleanCount: number;
     blocking: CSVRowIssue[];
     normalizable: CSVRowNorm[];
+    demoCapInfo?: DemoCapInfo | null;
   } | null;
   onAccept: () => void;
 }
@@ -28,19 +47,36 @@ interface CSVReviewModalProps {
 export function CSVReviewModal({ isOpen, onClose, result, onAccept }: CSVReviewModalProps) {
   const [expandNorms, setExpandNorms] = useState(false);
   const [expandBlocking, setExpandBlocking] = useState(false);
+  const [expandSkipped, setExpandSkipped] = useState(false);
 
   if (!result) return null;
 
-  const { cleanCount, blocking, normalizable } = result;
+  const { cleanCount, blocking, normalizable, demoCapInfo } = result;
   const hasBlocking = blocking.length > 0;
   const hasNormalizable = normalizable.length > 0;
-  const canImport = cleanCount > 0 && !hasBlocking;
+  const hasDemoCap = Boolean(demoCapInfo && demoCapInfo.skippedCount > 0);
+  const effectiveReadyCount = hasDemoCap && demoCapInfo ? demoCapInfo.willImportCount : cleanCount;
+  const canImport = hasDemoCap && demoCapInfo
+    ? demoCapInfo.willImportCount > 0 && !hasBlocking
+    : cleanCount > 0 && !hasBlocking;
 
   const visibleNorms = expandNorms ? normalizable : normalizable.slice(0, 2);
   const remainingNormsCount = normalizable.length - 2;
 
   const visibleBlocking = expandBlocking ? blocking : blocking.slice(0, 2);
   const remainingBlockingCount = blocking.length - 2;
+
+  const skippedRows = demoCapInfo?.skippedRows || [];
+  const visibleSkipped = expandSkipped ? skippedRows : skippedRows.slice(0, 3);
+  const remainingSkippedCount = skippedRows.length - 3;
+
+  const acceptLabel = hasDemoCap && demoCapInfo
+    ? (demoCapInfo.willImportCount > 0
+      ? `Import ${demoCapInfo.willImportCount} & Skip ${demoCapInfo.skippedCount}`
+      : 'Cap Reached (0 to Import)')
+    : 'Accept & Import';
+
+  const cancelLabel = hasDemoCap ? 'Cancel Import' : 'Cancel — Fix CSV';
 
   return (
     <Modal
@@ -65,7 +101,7 @@ export function CSVReviewModal({ isOpen, onClose, result, onAccept }: CSVReviewM
               transition: 'all 0.15s ease',
             }}
           >
-            Cancel — Fix CSV
+            {cancelLabel}
           </button>
           <button
             onClick={onAccept}
@@ -84,19 +120,26 @@ export function CSVReviewModal({ isOpen, onClose, result, onAccept }: CSVReviewM
               transition: 'all 0.15s ease',
             }}
           >
-            Accept & Import
+            {acceptLabel}
           </button>
         </>
       }
     >
       <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
         {/* Status Header Badge Grid */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '12px' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: `repeat(${hasDemoCap ? 4 : 3}, 1fr)`, gap: '12px' }}>
           <div style={{ padding: '12px', borderRadius: '12px', textAlign: 'center', backgroundColor: 'rgba(16, 185, 129, 0.1)', border: '1px solid rgba(16, 185, 129, 0.25)' }}>
             <div style={{ fontSize: '20px' }}>✅</div>
-            <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#34d399', marginTop: '4px' }}>{cleanCount}</div>
-            <div style={{ fontSize: '10px', color: '#a7f3d0', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 600 }}>Ready</div>
+            <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#34d399', marginTop: '4px' }}>{effectiveReadyCount}</div>
+            <div style={{ fontSize: '10px', color: '#a7f3d0', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 600 }}>{hasDemoCap ? 'Will Import' : 'Ready'}</div>
           </div>
+          {hasDemoCap && demoCapInfo && (
+            <div style={{ padding: '12px', borderRadius: '12px', textAlign: 'center', backgroundColor: 'rgba(249, 115, 22, 0.12)', border: '1px solid rgba(249, 115, 22, 0.3)' }}>
+              <div style={{ fontSize: '20px' }}>✂️</div>
+              <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#fb923c', marginTop: '4px' }}>{demoCapInfo.skippedCount}</div>
+              <div style={{ fontSize: '10px', color: '#fed7aa', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 600 }}>Cut (Cap)</div>
+            </div>
+          )}
           <div style={{ padding: '12px', borderRadius: '12px', textAlign: 'center', backgroundColor: 'rgba(245, 158, 11, 0.1)', border: '1px solid rgba(245, 158, 11, 0.25)' }}>
             <div style={{ fontSize: '20px' }}>⚠️</div>
             <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#fbbf24', marginTop: '4px' }}>{normalizable.length}</div>
@@ -108,6 +151,46 @@ export function CSVReviewModal({ isOpen, onClose, result, onAccept }: CSVReviewM
             <div style={{ fontSize: '10px', color: '#fca5a5', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 600 }}>Blocked</div>
           </div>
         </div>
+
+        {/* Demo Cap Truncation Notice */}
+        {hasDemoCap && demoCapInfo && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '14px 16px', borderRadius: '12px', border: '1px solid rgba(249, 115, 22, 0.35)', backgroundColor: 'rgba(249, 115, 22, 0.08)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <h4 style={{ fontSize: '12px', fontWeight: 'bold', textTransform: 'uppercase', color: '#fb923c', margin: 0, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <span>✂️</span> Marketer Demo Cap ({demoCapInfo.cap} {demoCapInfo.entity} max)
+              </h4>
+              <span style={{ fontSize: '10px', color: '#fed7aa', padding: '2px 8px', borderRadius: '9999px', backgroundColor: 'rgba(249, 115, 22, 0.2)', fontWeight: 600 }}>
+                {demoCapInfo.currentCount}/{demoCapInfo.cap} In DB
+              </span>
+            </div>
+
+            <p style={{ fontSize: '12px', color: '#fed7aa', margin: 0, lineHeight: 1.5 }}>
+              {demoCapInfo.willImportCount > 0
+                ? `Proceeding will import ${demoCapInfo.willImportCount} ${demoCapInfo.entity} (${demoCapInfo.willInsertCount} new + ${demoCapInfo.willUpdateCount} updates) up to the ${demoCapInfo.cap}-${demoCapInfo.entity} cap, and cut out ${demoCapInfo.skippedCount} extra row(s). Or click "${cancelLabel}" to abort completely.`
+                : `The Marketer Demo database already has ${demoCapInfo.currentCount}/${demoCapInfo.cap} ${demoCapInfo.entity}. No new records can be added unless you wipe demo data in Settings.`
+              }
+            </p>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px', color: '#fed7aa' }}>
+              {visibleSkipped.map((item, idx) => (
+                <div key={idx} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', padding: '5px 0', borderBottom: idx < visibleSkipped.length - 1 ? '1px solid rgba(249, 115, 22, 0.12)' : 'none' }}>
+                  <span style={{ fontWeight: 600, color: '#fb923c', flexShrink: 0 }}>Row {item.rowIndex}:</span>
+                  <span style={{ textAlign: 'left', flex: 1 }}>{item.id} — {item.label}</span>
+                  <span style={{ fontSize: '11px', color: '#fdba74', flexShrink: 0 }}>Will Skip</span>
+                </div>
+              ))}
+            </div>
+
+            {remainingSkippedCount > 0 && (
+              <button
+                onClick={() => setExpandSkipped(!expandSkipped)}
+                style={{ background: 'none', border: 'none', width: '100%', textAlign: 'center', fontSize: '12px', color: '#fb923c', fontWeight: 600, paddingTop: '8px', cursor: 'pointer', borderTop: '1px solid rgba(249, 115, 22, 0.15)' }}
+              >
+                {expandSkipped ? '▲ Show less' : `▼ ${remainingSkippedCount} more row(s) will be cut out. Click to view.`}
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Blocking Errors Section */}
         {hasBlocking && (
@@ -184,7 +267,9 @@ export function CSVReviewModal({ isOpen, onClose, result, onAccept }: CSVReviewM
         <p style={{ fontSize: '12px', color: '#94a3b8', lineHeight: 1.5, textAlign: 'center', margin: 0 }}>
           {hasBlocking 
             ? "Your CSV file contains rows that cannot be processed. Please fix the blocked rows and try again." 
-            : "Review the proposed normalization updates. Click 'Accept & Import' to apply changes and write to database."
+            : hasDemoCap && demoCapInfo
+              ? `Choose '${acceptLabel}' to commit allowed rows now, or '${cancelLabel}' to discard without modifying the database.`
+              : "Review the proposed normalization updates. Click 'Accept & Import' to apply changes and write to database."
           }
         </p>
       </div>

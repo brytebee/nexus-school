@@ -43,10 +43,18 @@ const nexusAPI = {
     },
     // Activity Log
     getActivityLog: (opts) => ipcRenderer.invoke('activity-log:get', opts),
-    validateCSVDryRun: (data) => ipcRenderer.invoke('validate-csv-dry-run', data),
+    validateCSVDryRun: async (data) => {
+        const res = await ipcRenderer.invoke('validate-csv-dry-run', data);
+        if (res && typeof res === 'object' && 'ok' in res) {
+            if (!res.ok) throw new Error(res.error || 'Dry-run validation failed');
+            return res.result;
+        }
+        return res;
+    },
 
     backupDatabase: () => ipcRenderer.invoke('database:backup'),
     restoreDatabase: () => ipcRenderer.invoke('database:restore'),
+    reseedDemoDms: () => ipcRenderer.invoke('demo:reseed-dms'),
     uiReady: () => ipcRenderer.send('ui-ready'),
     ensureFocus: () => ipcRenderer.send('window:ensure-focus'),
     getIdentity: () => ipcRenderer.invoke('get-identity'),

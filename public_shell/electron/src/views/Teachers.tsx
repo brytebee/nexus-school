@@ -271,7 +271,7 @@ export function Teachers() {
     // Dry-run validation before writing
     try {
       const dryRun = await (window as any).nexusAPI?.validateCSVDryRun?.({ filePath: file.path, type: 'teachers' });
-      if (dryRun && (dryRun.blocking?.length > 0 || dryRun.normalizable?.length > 0)) {
+      if (dryRun && (dryRun.blocking?.length > 0 || dryRun.normalizable?.length > 0 || (dryRun.demoCapInfo?.skippedCount ?? 0) > 0)) {
         setPendingCsvFile(file);
         setCsvReviewResult(dryRun);
         setCsvReviewOpen(true);

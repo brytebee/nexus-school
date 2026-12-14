@@ -365,6 +365,24 @@ function App() {
 
       {/* Activation Banner removed — enforcement suspended in v1.0.78 */}
 
+      {/* ── Marketer Demo Mode Banner ── */}
+      {license?.is_demo && (
+        <div style={{
+          position: 'fixed', top: 0, left: 0, right: 0, zIndex: 9100,
+          background: 'linear-gradient(90deg, #7f1d1d, #991b1b)',
+          borderBottom: '1px solid rgba(252, 165, 165, 0.35)',
+          padding: '6px 20px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '12px',
+          height: '32px', boxSizing: 'border-box', fontSize: '11px', color: '#fee2e2', fontWeight: 700, letterSpacing: '0.03em'
+        }}>
+          <span>🧪 MARKETER DEMO BUILD — MAX 15 STUDENTS · 5 TEACHERS · 2 MOBILE DEVICES · PDFS WATERMARKED</span>
+          {license.demo_expires_at && (
+            <span style={{ opacity: 0.85, fontWeight: 500 }}>
+              (Expires {new Date(license.demo_expires_at).toLocaleDateString()})
+            </span>
+          )}
+        </div>
+      )}
+
       {/* ── Grace Period / Revocation Warning Banner ── */}
       {!license?.needs_activation && (license?.in_grace || license?.server_revoked) && showGraceBanner && (
         <div style={{

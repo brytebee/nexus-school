@@ -1,0 +1,229 @@
+name: Build Marketer Test Installers (Isolated Demo)
+
+on:
+  workflow_dispatch:
+    inputs:
+      expiry_days:
+        description: 'Demo build lifetime in days (default 45)'
+        required: false
+        default: '45'
+  push:
+    tags:
+      - 'marketer-v*'
+
+jobs:
+  build-android-demo:
+    name: Build Demo Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: gradle
+
+      - name: Decode keystore from secret
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_B64 }}" | base64 -d > public_shell/android/nexus-release.jks
+
+      - name: Write gradle.properties
+        run: |
+          cat > public_shell/android/gradle.properties << 'EOF'
+          android.useAndroidX=true
+          android.enableJetifier=true
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          EOF
+
+      - name: Make gradlew executable
+        run: chmod +x public_shell/android/gradlew
+
+      - name: Build demo release APK
+        run: |
+          ./gradlew assembleDemoRelease \
+            -PNEXUS_STORE_FILE=nexus-release.jks \
+            -PNEXUS_STORE_PASSWORD=${{ secrets.ANDROID_STORE_PASSWORD }} \
+            -PNEXUS_KEY_ALIAS=${{ secrets.ANDROID_KEY_ALIAS }} \
+            -PNEXUS_KEY_PASSWORD=${{ secrets.ANDROID_KEY_PASSWORD }}
+        working-directory: public_shell/android
+
+      - name: Upload Demo APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: marketer-demo-android-apk
+          path: public_shell/android/build/outputs/apk/demo/release/*.apk
+          if-no-files-found: error
+
+  build-win-demo:
+    name: Build Demo Windows Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: public_shell/electron/package-lock.json
+
+      - name: Set up JDK 17 for Android APK bundle
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Decode Android keystore for bundled demo APK
+        shell: bash
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_B64 }}" | base64 -d > public_shell/android/nexus-release.jks
+
+      - name: Install npm dependencies
+        run: npm install
+        working-directory: public_shell/electron
+
+      - name: Stamp demo build flavor (no production secrets)
+        shell: bash
+        run: |
+          DEMO_EXPIRY_DAYS="${{ github.event.inputs.expiry_days || '45' }}" node scripts/stamp-demo-flavor.js
+        working-directory: public_shell/electron
+
+      - name: Run test suite
+        run: npm test
+        working-directory: public_shell/electron
+
+      - name: Build Windows Demo NSIS Installer
+        run: npm run dist:win -- --publish never
+        working-directory: public_shell/electron
+        env:
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+      - name: Upload Windows Demo Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: marketer-demo-win-installer
+          path: public_shell/electron/release/*.exe
+          if-no-files-found: error
+
+  build-mac-demo:
+    name: Build Demo macOS DMG
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: public_shell/electron/package-lock.json
+
+      - name: Set up JDK 17 for Android APK bundle
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Decode Android keystore for bundled demo APK
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_B64 }}" | base64 -d > public_shell/android/nexus-release.jks
+          chmod +x public_shell/android/gradlew
+
+      - name: Install npm dependencies
+        run: npm install
+        working-directory: public_shell/electron
+
+      - name: Stamp demo build flavor (no production secrets)
+        run: |
+          DEMO_EXPIRY_DAYS="${{ github.event.inputs.expiry_days || '45' }}" node scripts/stamp-demo-flavor.js
+        working-directory: public_shell/electron
+
+      - name: Run test suite
+        run: npm test
+        working-directory: public_shell/electron
+
+      - name: Build macOS Demo DMG
+        run: npm run dist:mac -- --publish never
+        working-directory: public_shell/electron
+        env:
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+      - name: Upload macOS Demo DMG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: marketer-demo-mac-dmg
+          path: public_shell/electron/release/*.dmg
+          if-no-files-found: error
+
+  build-linux-demo:
+    name: Build Demo Linux Packages
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev \
+            libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libxcomposite1 \
+            libxdamage1 libxrandr2 libgbm1
+          sudo apt-get install -y libasound2 || sudo apt-get install -y libasound2t64
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: public_shell/electron/package-lock.json
+
+      - name: Set up JDK 17 for Android APK bundle
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Decode Android keystore for bundled demo APK
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_B64 }}" | base64 -d > public_shell/android/nexus-release.jks
+          chmod +x public_shell/android/gradlew
+
+      - name: Install npm dependencies
+        run: npm install
+        working-directory: public_shell/electron
+
+      - name: Stamp demo build flavor (no production secrets)
+        run: |
+          DEMO_EXPIRY_DAYS="${{ github.event.inputs.expiry_days || '45' }}" node scripts/stamp-demo-flavor.js
+        working-directory: public_shell/electron
+
+      - name: Run test suite
+        run: npm test
+        working-directory: public_shell/electron
+
+      - name: Build Linux Demo Packages
+        run: npm run dist:linux:native -- --publish never
+        working-directory: public_shell/electron
+        env:
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+      - name: Upload Linux Demo Packages Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: marketer-demo-linux-packages
+          path: |
+            public_shell/electron/release/*.AppImage
+            public_shell/electron/release/*.deb
+          if-no-files-found: error

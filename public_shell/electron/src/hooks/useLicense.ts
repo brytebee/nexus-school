@@ -13,6 +13,9 @@ export interface LicenseStatus {
   server_revoked?: boolean;
   expires_at?: number;
   student_count?: number;
+  is_demo?: boolean;
+  demo_expires_at?: number;
+  demo_caps?: Record<string, number>;
   message?: string;
   reason?: 'no_license' | 'expired' | 'tampered' | 'hardware_mismatch' | 'clock_rollback' | 'invalid_tier' | 'server_revoked';
 }

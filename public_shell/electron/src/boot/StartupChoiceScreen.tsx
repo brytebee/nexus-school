@@ -11,8 +11,12 @@ export function StartupChoiceScreen({ onStartFresh, onConnectCloud }: StartupCho
   const [restoring, setRestoring] = useState(false);
   const [restoreError, setRestoreError] = useState('');
   const [schoolName, setSchoolName] = useState('Nexus School OS');
+  const [isDemo, setIsDemo] = useState(false);
 
   useEffect(() => {
+    api?.getLicenseStatus?.()
+      .then((lic: any) => { if (lic?.is_demo) setIsDemo(true); })
+      .catch(() => {});
     // Try to read school identity for branding (may not exist yet on first run)
     api?.getIdentity?.()
       .then((id: any) => {
@@ -21,6 +25,21 @@ export function StartupChoiceScreen({ onStartFresh, onConnectCloud }: StartupCho
       })
       .catch(() => {});
   }, []);
+
+  const handleReseedDms = async () => {
+    setRestoring(true);
+    setRestoreError('');
+    try {
+      const res = await api?.reseedDemoDms?.();
+      if (res?.ok === false) {
+        setRestoreError(res.error || 'Failed to restore DMS demo preset.');
+        setRestoring(false);
+      }
+    } catch (err: any) {
+      setRestoreError(err?.message || 'Unexpected error during demo reseed.');
+      setRestoring(false);
+    }
+  };
 
   const handleRestore = async () => {
     setRestoring(true);
@@ -219,7 +238,42 @@ export function StartupChoiceScreen({ onStartFresh, onConnectCloud }: StartupCho
           )}
         </button>
 
-        {/* ── Connect Cloud School ── */}
+        {/* ── Connect Cloud School (Prod) OR Restore DMS Demo Preset (Demo) ── */}
+        {isDemo ? (
+          <button
+            onClick={handleReseedDms}
+            disabled={restoring}
+            style={{
+              background: 'linear-gradient(135deg, rgba(245,158,11,0.18) 0%, rgba(217,119,6,0.08) 100%)',
+              border: '1px solid rgba(245,158,11,0.45)',
+              borderRadius: '20px',
+              padding: '32px 28px',
+              cursor: restoring ? 'wait' : 'pointer',
+              textAlign: 'left',
+              color: '#fff',
+              transition: 'all 0.25s ease',
+              backdropFilter: 'blur(12px)',
+              WebkitBackdropFilter: 'blur(12px)',
+              boxShadow: '0 8px 32px rgba(245,158,11,0.12)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '14px',
+            }}
+          >
+            <div style={{ fontSize: '36px' }}>🧪</div>
+            <div>
+              <div style={{ fontSize: '17px', fontWeight: 700, marginBottom: '6px', color: '#fbbf24' }}>
+                Restore DMS Demo Preset
+              </div>
+              <div style={{ fontSize: '12px', color: 'rgba(255,255,255,0.55)', lineHeight: '1.65' }}>
+                Load the pre-populated Dapson Memorial Schools (DMS) demo dataset (PIN: 1234).
+              </div>
+            </div>
+            <div style={{ marginTop: '4px', fontSize: '11px', fontWeight: 600, color: '#fbbf24' }}>
+              Load DMS demo data →
+            </div>
+          </button>
+        ) : (
         <button
           onClick={onConnectCloud}
           style={{
@@ -267,6 +321,7 @@ export function StartupChoiceScreen({ onStartFresh, onConnectCloud }: StartupCho
             Connect &amp; seed →
           </div>
         </button>
+        )}
       </div>
 
       {/* Error message */}

@@ -7,6 +7,7 @@ import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import com.nexus.school.BuildConfig
 import com.nexus.school.R
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
@@ -59,7 +60,7 @@ class HandshakeActivity : AppCompatActivity() {
         identityManager = IdentityManager(this)
         
         findViewById<android.widget.Button>(R.id.manual_setup_btn).apply {
-            text = "Can't Scan? Connect with PIN"
+            text = if (BuildConfig.IS_DEMO) "DEMO APP — Connect with PIN" else "Can't Scan? Connect with PIN"
             setOnClickListener {
                 showPinSetupDialog()
             }
@@ -295,7 +296,8 @@ class HandshakeActivity : AppCompatActivity() {
                     teacher_name = identityManager.getTeacherName(),
                     public_key = identityManager.getPublicKey(),
                     thermal_status = identityManager.getThermalStatus(),
-                    device_model = deviceModel
+                    device_model = deviceModel,
+                    app_flavor = BuildConfig.APP_FLAVOR
                 )
 
                 val result = kotlinx.coroutines.withTimeout(15_000L) {
@@ -341,7 +343,8 @@ class HandshakeActivity : AppCompatActivity() {
                     teacher_name = "",
                     public_key = identityManager.getPublicKey(),
                     thermal_status = identityManager.getThermalStatus(),
-                    device_model = deviceModel
+                    device_model = deviceModel,
+                    app_flavor = BuildConfig.APP_FLAVOR
                 )
 
                 val result = kotlinx.coroutines.withTimeout(15_000L) {
@@ -367,6 +370,28 @@ class HandshakeActivity : AppCompatActivity() {
     }
 
     private fun onHandshakeSuccess(result: HandshakeResponse) {
+        if (BuildConfig.IS_DEMO && !result.demo_mode) {
+            isHandshaking = false
+            runOnUiThread {
+                android.widget.Toast.makeText(
+                    this@HandshakeActivity,
+                    "Marketer Demo APK can only pair with a Marketer Demo Desktop Hub.",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            }
+            return
+        }
+        if (!BuildConfig.IS_DEMO && result.demo_mode) {
+            isHandshaking = false
+            runOnUiThread {
+                android.widget.Toast.makeText(
+                    this@HandshakeActivity,
+                    "Production APK cannot pair with a Marketer Demo Hub.",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            }
+            return
+        }
         runOnUiThread {
             if (result.teacher_id != null && result.teacher_name != null) {
                 identityManager.saveTeacherIdentity(result.teacher_id, result.teacher_name)

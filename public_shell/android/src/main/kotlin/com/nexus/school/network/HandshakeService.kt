@@ -94,7 +94,8 @@ data class HandshakeResponse(
     val class_subjects: Map<String, List<String>> = emptyMap(),
     val form_class: String? = null,
     val scores: List<com.nexus.school.data.StudentScore> = emptyList(),  // pre-existing Hub scores
-    val class_curriculum_types: JsonObject? = null
+    val class_curriculum_types: JsonObject? = null,
+    val demo_mode: Boolean = false
 )
 
 @Serializable
@@ -104,7 +105,8 @@ data class DeviceResponse(
     val teacher_name: String,
     val public_key: String,
     val thermal_status: String,
-    val device_model: String
+    val device_model: String,
+    val app_flavor: String = "prod"
 )
 
 @Serializable
@@ -113,7 +115,8 @@ data class PinHandshakeRequest(
     val device_id: String,
     val device_model: String,
     val public_key: String,
-    val thermal_status: String
+    val thermal_status: String,
+    val app_flavor: String = "prod"
 )
 
 class HandshakeService {
@@ -176,7 +179,8 @@ class HandshakeService {
                 device_id = response.device_id,
                 device_model = response.device_model,
                 public_key = response.public_key,
-                thermal_status = response.thermal_status
+                thermal_status = response.thermal_status,
+                app_flavor = response.app_flavor
             )
             val httpResponse: HttpResponse = client.post("http://$ip:$port/api/handshake-pin") {
                 contentType(ContentType.Application.Json)

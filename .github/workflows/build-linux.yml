@@ -100,6 +100,7 @@ jobs:
         working-directory: public_shell/electron
 
       - name: Force overwrite release assets on nexus-school-releases
+        if: github.ref != 'refs/heads/marketer-test' && !startsWith(github.ref, 'refs/tags/marketer-')
         shell: bash
         run: |
           VERSION=$(node -p "require('./package.json').version")
@@ -114,6 +115,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
 
       - name: Register release on nexus-api
+        if: github.ref != 'refs/heads/marketer-test' && !startsWith(github.ref, 'refs/tags/marketer-')
         shell: bash
         run: |
           VERSION=$(node -p "require('./package.json').version")

@@ -1326,6 +1326,29 @@ export function Settings({ onResetSuccess, onTabChange }: SettingsProps) {
     }
   };
 
+  // Restore DMS Demo Preset helper (Marketer Demo build only)
+  const handleReseedDemoDms = async () => {
+    const Swal = (window as any).Swal;
+    const confirmed = Swal
+      ? (await Swal.fire({
+          title: 'Restore DMS Demo Data?',
+          text: 'This resets the database back to the baked Dapson Memorial Schools (DMS) demo preset and restarts the app.',
+          icon: 'warning',
+          showCancelButton: true,
+          confirmButtonText: 'Yes, Restore DMS Preset',
+          confirmButtonColor: '#f59e0b',
+          background: '#0d1235',
+          color: '#fff',
+        })).isConfirmed
+      : confirm('Restore DMS Demo Data and restart?');
+    if (!confirmed) return;
+    const res = await (window as any).electronAPI?.reseedDemoDms?.();
+    if (res && !res.ok) {
+      if (Swal) Swal.fire({ title: 'Error', text: res.error || 'Failed to reseed', icon: 'error', background: '#0d1235', color: '#fff' });
+      else alert(res.error || 'Failed to reseed');
+    }
+  };
+
   // Restore Database Backup helper
   const handleRestoreDatabase = async () => {
     if (!currentAdminUser || currentAdminUser.role_level < 9) {
@@ -2820,6 +2843,31 @@ export function Settings({ onResetSuccess, onTabChange }: SettingsProps) {
             >
               🔄 Select Backup file
             </button>
+            {license?.is_demo && (
+              <button
+                onClick={handleReseedDemoDms}
+                id="reseed-demo-dms-btn"
+                className="secondary-btn"
+                style={{
+                  width: '100%',
+                  marginTop: '8px',
+                  fontSize: '12px',
+                  padding: '8px',
+                  borderColor: '#f59e0b',
+                  color: '#f59e0b',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '6px',
+                  background: 'rgba(245,158,11,0.08)',
+                  cursor: 'pointer',
+                  border: '1px solid',
+                  borderRadius: '6px',
+                }}
+              >
+                🧪 Restore DMS Demo Preset
+              </button>
+            )}
           </div>
         ) : (
           <div

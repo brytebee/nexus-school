@@ -24,6 +24,7 @@ const crypto = require("crypto");
 const os = require("os");
 const dgram = require("dgram");
 const { database, server, reports } = require("@nexus/engine");
+const { isDemoBuild, getDemoBuildInfo, isDemoExpired, installDemoTriggers, validateDemoDatabase, checkDemoCap, DEMO_CAPS } = require("@nexus/engine").demoConfig;
 const reportAssembler = require("@nexus/engine").reportAssembler || require("@nexus/engine/src/report-assembler");
 const gradingConfigResolver = require("@nexus/engine").gradingConfigResolver || (() => {
   try { return require("../../private_engine/src/gradingConfigResolver"); }
@@ -329,6 +330,36 @@ function isValidName(v) {
 const originalHandle = ipcMain.handle;
 ipcMain.handle = function(channel, listener) {
     const wrapper = async (event, ...args) => {
+        if (isDemoBuild()) {
+            const DEMO_BLOCKED_CHANNELS = [
+                'sync:cloud-bootstrap',
+                'sync:cloud-connect-request-otp',
+                'sync:cloud-connect',
+                'sync:activate-cloud',
+                'sync:push',
+                'sync:pull',
+                'sync:trigger',
+                'cloud-pulse:init-bot',
+                'cloud-pulse:reset-bot',
+                'results:dispatch',
+                'results:publish',
+                'paystack:get-banks',
+                'paystack:resolve-account',
+                'license:import',
+                'license:activate-online',
+                'license:migrate-hardware',
+                'pulse:send-message',
+                'pulse:broadcast',
+            ];
+            if (DEMO_BLOCKED_CHANNELS.includes(channel)) {
+                return {
+                    ok: false,
+                    error: 'DEMO_RESTRICTED',
+                    message: 'Cloud sync, WhatsApp dispatch, Paystack, and license changes are disabled in the Marketer Demo build.',
+                };
+            }
+        }
+
         const quotaError = assertQuotaCompliant(channel);
         if (quotaError) return quotaError;
 
@@ -498,6 +529,10 @@ ipcMain.handle('read-guide-file', async (event, filename) => {
 // ── ALL ipcMain.handle registrations (ONCE at module scope) ──────────────────
 
 ipcMain.on("pulse:start", () => {
+    if (isDemoBuild()) {
+        console.warn("[Pulse] Blocked: WhatsApp Pulse bot is disabled in Marketer Demo build.");
+        return;
+    }
     const actErr = assertActivated('pulse:start');
     if (actErr) {
         console.warn("[Pulse] Blocked: school not activated.");
@@ -603,6 +638,11 @@ ipcMain.once("ui-ready", () => {
 
   // Phase 3: Autostart available to all tiers
 
+  if (isDemoBuild()) {
+    console.log('[AUTOSTART-DIAG] Marketer Demo build — skipping message queue, Paystack polling, and Pulse autostart.');
+    return;
+  }
+
   console.log('[AUTOSTART-DIAG] ✓ Tier eligible — starting message queue worker and Paystack polling worker...');
   startMessageQueueWorker();
   startPaystackPollingWorker();
@@ -697,6 +737,25 @@ ipcMain.once("ui-ready", () => {
         return { ok: false, reason: 'cancelled' };
       }
       const src = result.filePaths[0];
+
+      if (isDemoBuild()) {
+        const BetterSqlite3 = require("better-sqlite3");
+        let candidateDb = null;
+        try {
+          candidateDb = new BetterSqlite3(src, { readonly: true, fileMustExist: true });
+          const check = validateDemoDatabase(candidateDb, { requireSeedMarker: true });
+          if (!check.valid) {
+            return {
+              ok: false,
+              error: `Restore blocked: ${check.violations.join(' ')} Only Marketer Demo backups within demo limits can be restored.`,
+            };
+          }
+        } catch (valErr) {
+          return { ok: false, error: `Invalid or unreadable backup database: ${valErr.message}` };
+        } finally {
+          try { candidateDb?.close(); } catch (_) {}
+        }
+      }
 
       // Close the DB connection before overwriting the file
       db.close();
@@ -5026,6 +5085,10 @@ ipcMain.handle(
       }
       ensureTeacherColumns();
       const db = database.getDb();
+      const teacherCapErr = checkDemoCap(db, 'teachers', id);
+      if (teacherCapErr) {
+        return { ok: false, error: teacherCapErr };
+      }
       const nowIso = new Date().toISOString();
       db.prepare(
         `INSERT INTO teachers (id, name, phone, email, signature, updated_at)
@@ -5154,6 +5217,10 @@ ipcMain.handle("add-student-form", (event, { id, name, class_name, class_arm, su
       return { ok: false, error: "Invalid parent email address format." };
     }
     const db = database.getDb();
+    const studentCapErr = checkDemoCap(db, 'students', id);
+    if (studentCapErr) {
+      return { ok: false, error: studentCapErr };
+    }
     // Lazy migration — runs inside the handler so the DB is guaranteed open.
     // SQLite throws "duplicate column name" on subsequent calls; the catch silences it.
      try { db.exec("ALTER TABLE students ADD COLUMN parent_phone_2 TEXT DEFAULT NULL"); } catch (_) {}
@@ -9264,6 +9331,45 @@ ipcMain.handle('pulse-bridge-ready', () => {
     return true;
 });
 
+ipcMain.handle("demo:reseed-dms", async () => {
+  if (!isDemoBuild()) {
+    return { ok: false, error: "Only available in Marketer Demo builds." };
+  }
+  try {
+    const db = ensureDatabaseInitialized();
+    const adminCount = db.prepare("SELECT COUNT(*) AS c FROM admin_users").get()?.c || 0;
+    if (adminCount > 0 && (!currentAdminSession || currentAdminSession.role_level < 9)) {
+      return { ok: false, error: "Superadmin access required to reseed demo data." };
+    }
+    const userDataPath = app.getPath("userData");
+    const dbPath = db.name || path.join(userDataPath, "nexus_os.db");
+    const seedDbPath = path.join(__dirname, "assets", "demo-seed", "demo-seed.sqlite");
+    const seedIdPath = path.join(__dirname, "assets", "demo-seed", "demo-identity.json");
+    if (!fs.existsSync(seedDbPath)) {
+      return { ok: false, error: "Demo seed database missing from package." };
+    }
+    try { db.close(); } catch (_) {}
+    for (const suffix of ["", "-wal", "-shm"]) {
+      const target = dbPath + suffix;
+      if (fs.existsSync(target)) {
+        try { fs.unlinkSync(target); } catch (_) {}
+      }
+    }
+    fs.copyFileSync(seedDbPath, dbPath);
+    if (fs.existsSync(seedIdPath) && identityFilePath) {
+      fs.copyFileSync(seedIdPath, identityFilePath);
+    }
+    setImmediate(() => {
+      relaunchApp();
+      setTimeout(() => app.exit(0), 300);
+    });
+    return { ok: true };
+  } catch (err) {
+    console.error("[Demo] Failed to reseed DMS demo data:", err);
+    return { ok: false, error: err.message };
+  }
+});
+
 ipcMain.handle("reset-app-data", async () => {
   console.log("[Electron] Resetting app data...");
 
@@ -9919,6 +10025,22 @@ function createWindow() {
 
     // Initialize SQLite Database — always use the user's persistent data directory
     let dbPath = path.join(userDataPath, 'nexus_os.db');
+
+    // Marketer Demo first-boot auto-seed (sanitized DMS preset)
+    if (isDemoBuild()) {
+      const demoSeedFlag = path.join(userDataPath, '.demo_seeded');
+      const seedDbPath = path.join(__dirname, 'assets', 'demo-seed', 'demo-seed.sqlite');
+      const seedIdPath = path.join(__dirname, 'assets', 'demo-seed', 'demo-identity.json');
+      if (!fs.existsSync(demoSeedFlag) && !fs.existsSync(dbPath) && fs.existsSync(seedDbPath)) {
+        fs.copyFileSync(seedDbPath, dbPath);
+        if (fs.existsSync(seedIdPath)) {
+          fs.copyFileSync(seedIdPath, identityFilePath);
+        }
+        fs.writeFileSync(demoSeedFlag, new Date().toISOString(), 'utf8');
+        console.log('[Demo] ✅ Seeded initial sanitized DMS demo database.');
+      }
+    }
+
     scholar.init(userDataPath);
 
     const betterSqlite3 = require("better-sqlite3");
@@ -9926,6 +10048,7 @@ function createWindow() {
     try {
       require("../../private_engine/src/database").init(dbPath, betterSqlite3);
     } catch (_) {}
+    installDemoTriggers(database.getDb());
     ensureIlsSchema(database.getDb());
     reconcileExistingStudentExtras(database.getDb());
     reconcileExistingFeeAdjustments(database.getDb());
@@ -9989,6 +10112,11 @@ function createWindow() {
     }
   }
 
+  if (isDemoBuild()) {
+    console.log('[Updater] Marketer Demo build — OTA auto-updater disabled.');
+    ipcMain.handle('updater:check',   () => ({ available: false, demoRestricted: true }));
+    ipcMain.handle('updater:install', () => {});
+  } else {
   try {
     const { autoUpdater } = require('electron-updater');
 
@@ -10071,6 +10199,7 @@ function createWindow() {
     console.warn('[Updater] electron-updater unavailable:', e.message);
     ipcMain.handle('updater:check',   () => ({ available: false }));
     ipcMain.handle('updater:install', () => {});
+  }
   }
 
 
@@ -10284,7 +10413,7 @@ function createWindow() {
   // loads immediately — avoids the admin-login flash on first install.
   {
     const _earlyLicensePath = path.join(app.getPath('userData'), 'license.nexus');
-    if (!fs.existsSync(_earlyLicensePath) && process.env.DEV_MODE !== 'true') {
+    if (!fs.existsSync(_earlyLicensePath) && process.env.DEV_MODE !== 'true' && !isDemoBuild()) {
       licenseStatus = { locked: true, reason: 'no_license', message: 'NO_LICENSE' };
       console.log('[License] No license file found — booting to activation screen.');
     }
@@ -11307,8 +11436,51 @@ function createWindow() {
     const sysConfPath  = path.join(userDataPath, 'nexus_sys.json');
     const db = database.getDb();
 
-    // Developer Override
-    if (process.env.DEV_MODE === 'true') {
+    // Baked Marketer Demo mode (ignores DEV_MODE and license.nexus overrides)
+    if (isDemoBuild()) {
+      let lastRunTs = 0;
+      let sysConf = {};
+      if (fs.existsSync(sysConfPath)) {
+        try { sysConf = JSON.parse(fs.readFileSync(sysConfPath, 'utf-8')); } catch {}
+        lastRunTs = sysConf.last_run_timestamp || 0;
+      }
+      let dbLastRun = 0;
+      try {
+        const row = db.prepare("SELECT value FROM system_settings WHERE key = '_sys_last_run'").get();
+        if (row && row.value) dbLastRun = parseInt(row.value, 10) || 0;
+      } catch (_) {}
+      const effectiveLastRun = Math.max(lastRunTs, dbLastRun);
+
+      const demoInfo = getDemoBuildInfo();
+      const dbIntegrity = validateDemoDatabase(db, { requireSeedMarker: false });
+
+      if (Date.now() < (effectiveLastRun - 60_000)) {
+        licenseStatus = { locked: true, message: 'System clock tampering detected. Correct system date/time to continue.', reason: 'clock_rollback', is_demo: true };
+      } else if (isDemoExpired()) {
+        licenseStatus = { locked: true, message: 'Marketer Demo build has expired. Request a new build from Nexus.', reason: 'expired', tier: 'Diamond', is_demo: true };
+      } else if (!dbIntegrity.valid) {
+        licenseStatus = { locked: true, message: `Demo limits exceeded: ${dbIntegrity.violations.join(' ')}`, reason: 'tampered', is_demo: true };
+      } else {
+        sysConf.last_run_timestamp = Date.now();
+        try {
+          fs.writeFileSync(sysConfPath, JSON.stringify(sysConf, null, 2));
+          db.prepare("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('_sys_last_run', ?)").run(String(Date.now()));
+        } catch (_) {}
+        licenseStatus = {
+          locked: false,
+          message: 'DEMO_MODE',
+          tier: 'Diamond',
+          student_count: DEMO_CAPS.students,
+          licensed_terms: [],
+          needs_activation: false,
+          is_activated: true,
+          is_demo: true,
+          demo_expires_at: demoInfo.expiresAt,
+          demo_caps: DEMO_CAPS,
+        };
+        setSchoolLicense({ payload: JSON.stringify(licenseStatus) });
+      }
+    } else if (process.env.DEV_MODE === 'true') {
       const DEV_VALID_TIERS = ['Standalone', 'Silver', 'Gold', 'Diamond'];
       const devTier = process.env.DEV_MOCK_TIER || 'Diamond';
       if (!DEV_VALID_TIERS.includes(devTier)) {

@@ -1,0 +1,8 @@
+Teacher_ID,Teacher_Name,Teacher_Phone,Class,Subjects,Class_Host
+TCH-TST-001,Mr. Ibrahim Musa,08000001101,JSS 1 Gold|JSS 2 Gold,Mathematics|Basic Science,JSS 1 Gold
+TCH-TST-002,Mrs. Funke Adeleke,08000001102,JSS 1 Silver|JSS 1 Diamond,English Language|Civic Education,FALSE
+TCH-TST-003,Mr. Emmanuel Okonkwo,08000001103,JSS 2 Gold|JSS 2 Diamond,Basic Technology|Computer Studies,JSS 2 Gold
+TCH-TST-004,Ms. Halima Abdullahi,08000001104,JSS 3 Gold,Social Studies|Business Studies,JSS 3 Gold
+TCH-TST-005,Mr. Babatunde Ogunleye,08000001105,SSS 1 Gold|SSS 2 Gold,Physics|Chemistry,SSS 1 Gold
+TCH-TST-006,Mrs. Nkechi Okafor,08000001106,SSS 1 Silver|SSS 2 Gold,Biology|Agricultural Science,FALSE
+TCH-TST-007,Mr. Yakubu Haruna,08000001107,Primary 1 Gold,Mathematics|English Studies,Primary 1 Gold

@@ -1,0 +1,18 @@
+Student_ID,First_Name,Last_Name,Class,Parent_Name,Parent_Email,Parent_Phone,Gender,DOB,Registration_Number,Subjects
+STU-TST-001,Amina,Bello,JSS 1 Gold,Usman Bello,parent.tst001@demo.local,08000000101,Female,2013-02-14,DMS/TST/001,Mathematics|English Language|Basic Science
+STU-TST-002,Chidi,Okafor,JSS 1 Silver,Ngozi Okafor,parent.tst002@demo.local,08000000102,Male,2013-05-22,DMS/TST/002,Mathematics|English Language|Civic Education
+STU-TST-003,Tunde,Adeyemi,JSS 1 Diamond,Folake Adeyemi,parent.tst003@demo.local,08000000103,Male,2013-07-09,DMS/TST/003,Mathematics|Basic Science|Computer Studies
+STU-TST-004,Zainab,Suleiman,JSS 1 Gold,Ibrahim Suleiman,parent.tst004@demo.local,08000000104,Female,2013-09-18,DMS/TST/004,English Language|Social Studies|Agricultural Science
+STU-TST-005,Emeka,Nwosu,JSS 2 Gold,Grace Nwosu,parent.tst005@demo.local,08000000105,Male,2012-03-11,DMS/TST/005,Mathematics|English Language|Basic Technology
+STU-TST-006,Fatima,Abubakar,JSS 2 Diamond,Musa Abubakar,parent.tst006@demo.local,08000000106,Female,2012-06-30,DMS/TST/006,Mathematics|Basic Science|Business Studies
+STU-TST-007,Kemi,Balogun,JSS 2 Gold,Olu Balogun,parent.tst007@demo.local,08000000107,Female,2012-10-04,DMS/TST/007,English Language|Civic Education|Computer Studies
+STU-TST-008,Sani,Garba,JSS 3 Gold,Hauwa Garba,parent.tst008@demo.local,08000000108,Male,2011-01-25,DMS/TST/008,Mathematics|English Language|Basic Science
+STU-TST-009,Adaeze,Eze,JSS 3 Gold,Chinedu Eze,parent.tst009@demo.local,08000000109,Female,2011-08-12,DMS/TST/009,Mathematics|Social Studies|Business Studies
+STU-TST-010,Damilola,Ojo,SSS 1 Gold,Yemi Ojo,parent.tst010@demo.local,08000000110,Male,2010-04-19,DMS/TST/010,Mathematics|English Language|Physics|Chemistry
+STU-TST-011,Hauwa,Danladi,SSS 1 Silver,Balarabe Danladi,parent.tst011@demo.local,08000000111,Female,2010-09-03,DMS/TST/011,Mathematics|English Language|Biology|Economics
+STU-TST-012,Ifeanyi,Uche,SSS 1 Gold,Nneka Uche,parent.tst012@demo.local,08000000112,Male,2010-11-27,DMS/TST/012,English Language|Government|Literature in English
+STU-TST-013,Bola,Fashola,SSS 2 Gold,Seyi Fashola,parent.tst013@demo.local,08000000113,Female,2009-02-08,DMS/TST/013,Mathematics|English Language|Physics|Biology
+STU-TST-014,Kabir,Lawal,SSS 2 Gold,Aisha Lawal,parent.tst014@demo.local,08000000114,Male,2009-06-15,DMS/TST/014,Mathematics|Chemistry|Agricultural Science
+STU-TST-015,Chioma,Mba,Primary 1 Gold,Patrick Mba,parent.tst015@demo.local,08000000115,Female,2019-03-21,DMS/TST/015,Mathematics|English Studies|Basic Science
+STU-TST-016,Sadiq,Yusuf,Primary 1 Gold,Maryam Yusuf,parent.tst016@demo.local,08000000116,Male,2019-07-14,DMS/TST/016,Mathematics|English Studies|Civic Education
+STU-TST-017,Temi,Adebayo,JSS 1 Silver,Bamidele Adebayo,parent.tst017@demo.local,08000000117,Female,2013-12-01,DMS/TST/017,Mathematics|English Language|Computer Studies

@@ -1,5 +1,6 @@
 const { ipcMain } = require('electron');
 const { normalizePhone } = require('./phone-utils');
+const { isDemoBuild, DEMO_CAPS, checkDemoCap } = require('@nexus/engine').demoConfig;
 
 // ── Local helpers (mirrors server.js equivalents) ──────────────────────────
 function generateCbtToken(length = 8) {
@@ -74,7 +75,10 @@ module.exports = function registerCBTHandlers(database) {
     });
 
     ipcMain.handle("cbt:create-bank", (event, { name, description, category }) => {
-        const stmt = database.getDb().prepare(
+        const db = database.getDb();
+        const capErr = checkDemoCap(db, 'cbt_question_banks');
+        if (capErr) return { success: false, error: capErr };
+        const stmt = db.prepare(
             "INSERT INTO cbt_question_banks (name, subject, class_category, description) VALUES (?, ?, ?, ?)"
         );
         const info = stmt.run(name, category || 'General', category || 'General', description || '');
@@ -173,7 +177,14 @@ module.exports = function registerCBTHandlers(database) {
     });
 
     ipcMain.handle("cbt:add-question", (event, { bank_id, question_text, option_a, option_b, option_c, option_d, correct_option, marks }) => {
-        const stmt = database.getDb().prepare(`
+        const db = database.getDb();
+        if (isDemoBuild()) {
+            const qCount = db.prepare("SELECT COUNT(*) AS c FROM cbt_questions WHERE bank_id = ?").get(bank_id)?.c || 0;
+            if (qCount >= DEMO_CAPS.cbt_questions_per_bank) {
+                return { success: false, error: `Demo limit reached: maximum ${DEMO_CAPS.cbt_questions_per_bank} questions per bank.` };
+            }
+        }
+        const stmt = db.prepare(`
             INSERT INTO cbt_questions (bank_id, question_text, option_a, option_b, option_c, option_d, correct_option, marks) 
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         `);
@@ -183,6 +194,10 @@ module.exports = function registerCBTHandlers(database) {
 
     ipcMain.handle("cbt:bulk-import-questions", (event, { bank_id, questions }) => {
         const db = database.getDb();
+        const existingQCount = isDemoBuild()
+            ? (db.prepare("SELECT COUNT(*) AS c FROM cbt_questions WHERE bank_id = ?").get(bank_id)?.c || 0)
+            : 0;
+        const maxAllowed = isDemoBuild() ? Math.max(0, DEMO_CAPS.cbt_questions_per_bank - existingQCount) : Infinity;
         const insert = db.prepare(`
             INSERT INTO cbt_questions (bank_id, question_text, option_a, option_b, option_c, option_d, correct_option, marks) 
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -190,6 +205,7 @@ module.exports = function registerCBTHandlers(database) {
         let imported = 0, skipped = 0;
         const tx = db.transaction((qs) => {
             for (const q of qs) {
+                if (imported >= maxAllowed) { skipped++; continue; }
                 const text = (q.question_text || '').trim();
                 if (!text) { skipped++; continue; }  // skip blank stems
                 // Coerce: Gemini may return null when answer key not found
@@ -227,6 +243,9 @@ module.exports = function registerCBTHandlers(database) {
     });
 
     ipcMain.handle("cbt:deploy-exam", (event, examData) => {
+        const db = database.getDb();
+        const examCapErr = checkDemoCap(db, 'cbt_exams');
+        if (examCapErr) return { success: false, error: examCapErr };
         const {
             title, bank_id, class_name, academic_session, term, question_count, duration_minutes, pass_mark_percentage,
             shuffle_questions, shuffle_options, exam_type, is_promotional, assessment_mapping, security_profile, result_release_policy,
@@ -481,6 +500,15 @@ module.exports = function registerCBTHandlers(database) {
     // --------------------------------------------------------
     ipcMain.handle("cbt:import-external-candidates", (event, candidates) => {
         const db = database.getDb();
+        if (isDemoBuild()) {
+            const currentExt = db.prepare("SELECT COUNT(*) AS c FROM cbt_external_candidates").get()?.c || 0;
+            if (currentExt + candidates.length > DEMO_CAPS.cbt_external_candidates) {
+                return {
+                    success: false,
+                    error: `Demo limit reached: maximum ${DEMO_CAPS.cbt_external_candidates} external candidates allowed in Marketer Demo build.`,
+                };
+            }
+        }
         const insert = db.prepare(`
             INSERT INTO cbt_external_candidates (name, guardian_phone, dob_year, dob_month, dob_day, exam_year, exam_month, exam_day, target_class, subjects)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -848,6 +876,9 @@ module.exports = function registerCBTHandlers(database) {
     });
 
     ipcMain.handle("cbt:dispatch-pulse-notifications", async (event, { exam_id, notify_parents, notify_teachers }) => {
+        if (isDemoBuild()) {
+            return { success: false, error: "WhatsApp Pulse broadcast is disabled in Marketer Demo builds." };
+        }
         const db = database.getDb();
         
         // 1. Fetch Exam details

@@ -30,6 +30,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nexus.school.BuildConfig
 import com.nexus.school.data.SyncDatabase
 import com.nexus.school.security.IdentityManager
 import kotlinx.coroutines.CoroutineScope
@@ -119,6 +120,22 @@ class AppLaunchActivity : AppCompatActivity() {
                             }
                         }
                         Spacer(modifier = Modifier.height(20.dp))
+
+                        if (BuildConfig.IS_DEMO) {
+                            Surface(
+                                color = Color(0xFF991B1B),
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.padding(bottom = 12.dp)
+                            ) {
+                                Text(
+                                    text = "MARKETER DEMO MODE",
+                                    color = Color(0xFFFEE2E2),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
 
                         Text(
                             text = schoolName,

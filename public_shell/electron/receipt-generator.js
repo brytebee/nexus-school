@@ -5,6 +5,22 @@
 "use strict";
 
 const PDFDocument = require('pdfkit');
+const { isDemoBuild } = require('@nexus/engine').demoConfig;
+
+function drawReceiptDemoWatermark(doc) {
+  if (!isDemoBuild()) return;
+  doc.save();
+  doc.rotate(-35, { origin: [297.64, 420.94] });
+  doc.fillColor('#dc2626')
+     .fillOpacity(0.16)
+     .font('Helvetica-Bold')
+     .fontSize(28)
+     .text('DEMO / TEST ONLY — NOT FOR OFFICIAL USE', -60, 405, {
+       width: 720,
+       align: 'center',
+     });
+  doc.restore();
+}
 
 async function resolveLogoBuffer(logoSource) {
   if (!logoSource || typeof logoSource !== 'string' || !logoSource.trim()) return null;
@@ -229,6 +245,8 @@ async function generateReceiptPdf(data) {
       doc.fillColor('#64748b').fontSize(8).font('Helvetica')
          .text('This receipt was generated automatically by Nexus School OS.', 40, currentY + 12, { align: 'center', width: 515 })
          .text('Thank you for your payment. For inquiries, please contact the school administration.', 40, currentY + 24, { align: 'center', width: 515 });
+
+      drawReceiptDemoWatermark(doc);
 
       doc.end();
 

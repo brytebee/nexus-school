@@ -26,7 +26,7 @@ if (fs.existsSync(srcDir) && fs.existsSync(destDir)) {
     const files = fs.readdirSync(srcDir);
     let copied = 0;
     for (const file of files) {
-      if (file.endsWith('.js')) {
+      if (file.endsWith('.js') || file === 'build-flavor.json') {
         fs.copyFileSync(path.join(srcDir, file), path.join(destDir, file));
         copied++;
       }

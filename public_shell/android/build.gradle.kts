@@ -18,6 +18,22 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    flavorDimensions += "tier"
+    productFlavors {
+        create("prod") {
+            dimension = "tier"
+            buildConfigField("Boolean", "IS_DEMO", "false")
+            buildConfigField("String", "APP_FLAVOR", "\"prod\"")
+        }
+        create("demo") {
+            dimension = "tier"
+            applicationIdSuffix = ".demo"
+            versionNameSuffix = "-demo"
+            buildConfigField("Boolean", "IS_DEMO", "true")
+            buildConfigField("String", "APP_FLAVOR", "\"demo\"")
+        }
+    }
+
     val keystorePath = project.findProperty("NEXUS_STORE_FILE") as? String
     val hasReleaseKeystore = !keystorePath.isNullOrBlank() && file(keystorePath).exists()
 
@@ -46,6 +62,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     composeOptions {
         kotlinCompilerExtensionVersion = "1.5.4"

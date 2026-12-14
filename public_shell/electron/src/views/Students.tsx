@@ -484,7 +484,7 @@ export function Students() {
     // ── Step 1: Dry-run validation — check for blocking/normalizable rows ──
     try {
       const dryRun = await (window as any).nexusAPI?.validateCSVDryRun?.({ filePath: file.path, type: 'students' });
-      if (dryRun && (dryRun.blocking?.length > 0 || dryRun.normalizable?.length > 0)) {
+      if (dryRun && (dryRun.blocking?.length > 0 || dryRun.normalizable?.length > 0 || (dryRun.demoCapInfo?.skippedCount ?? 0) > 0)) {
         setPendingCsvFile(file);
         setPendingCsvType('roster');
         setCsvReviewResult(dryRun);

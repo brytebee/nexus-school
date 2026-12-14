@@ -1,6 +1,7 @@
 "use strict";
 
-const { database, gradingConfigResolver } = require("@nexus/engine");
+const { database, gradingConfigResolver, demoConfig } = require("@nexus/engine");
+const isDemoMode = () => Boolean(demoConfig?.isDemoBuild?.());
 const { getMatchableDigits } = require("./phone-utils");
 const { normalizeAttendanceStatus } = require("./attendance-monitoring");
 const attendanceLib = require("./src/lib/attendance");
@@ -35,6 +36,7 @@ function getApiBase() {
 }
 
 function isCloudEnabled(db) {
+  if (isDemoMode()) return false;
   try {
     const row = db.prepare("SELECT value FROM app_settings WHERE key = 'cloud_pulse_enabled'").get();
     return row?.value === 'true';
@@ -140,6 +142,7 @@ function getSchoolWebsiteUrl(db) {
  * and pushes to nexus-api /api/sync/push
  */
 async function pushSchoolDelta() {
+  if (isDemoMode()) return { ok: false, skipped: true, reason: "DEMO_RESTRICTED" };
   const db = database.getDb();
   const schoolId = getSchoolId(db);
   if (!schoolId) {
@@ -561,6 +564,7 @@ function persistSyncedFeatureFlags(db, features, sourceLabel) {
 }
 
 async function pullPendingSyncEvents() {
+  if (isDemoMode()) return { ok: false, skipped: true, reason: "DEMO_RESTRICTED" };
   const db = database.getDb();
   const schoolId = getSchoolId(db);
   if (!schoolId) return { ok: false, reason: "no_school_id" };
@@ -1196,6 +1200,7 @@ function isRecordAtOrBeforeTombstone(recordTs, deletedAtMs) {
  * to the connected school website so public applicants choose from exact school classes.
  */
 async function pushClassesToWebsite() {
+  if (isDemoMode()) return { ok: false, skipped: true, reason: "DEMO_RESTRICTED" };
   const db = database.getDb();
   const schoolId = getSchoolId(db);
   if (!schoolId) return { ok: false, reason: "no_school_id" };
@@ -1374,6 +1379,7 @@ async function pushClassesToWebsite() {
  * Enables the online /staff portal to mirror local staff portal grading and attendance.
  */
 async function pushStaffRosterToWebsite(options = {}) {
+  if (isDemoMode()) return { ok: false, skipped: true, reason: "DEMO_RESTRICTED" };
   const { deletedStudentIds = [], deletedTeacherIds = [], force = false } = options || {};
   const db = database.getDb();
   const schoolId = getSchoolId(db);
@@ -2869,6 +2875,7 @@ function reconcileCbtPacks(db, packs) {
  * Pulls question banks from the school website (/api/sync/cbt) and hydrates local SQLite.
  */
 async function pullCbtBanksFromWebsite() {
+  if (isDemoMode()) return { ok: false, skipped: true, reason: "DEMO_RESTRICTED" };
   const db = database.getDb();
   const schoolId = getSchoolId(db);
   if (!schoolId) return { ok: false, reason: "no_school_id" };
@@ -3417,6 +3424,7 @@ async function dispatchSyncPackage(payload, options = {}) {
  * 3. Full 2-Way Sync Loop Cycle
  */
 async function performSyncCycle() {
+  if (isDemoMode()) return { ok: false, skipped: true, reason: "DEMO_RESTRICTED" };
   if (isSyncing) return;
   isSyncing = true;
   try {
@@ -3488,6 +3496,10 @@ function initSyncWorker(mainWindow) {
 }
 
 function startSyncSchedule(intervalMs = 2 * 60 * 1000) {
+  if (isDemoMode()) {
+    console.log("[Sync Worker] Marketer Demo build — cloud sync schedule disabled.");
+    return;
+  }
   const db = database.getDb();
   if (!isCloudEnabled(db)) {
     console.log("[Sync Worker] Cloud Pulse is disabled — sync schedule not started.");
@@ -3654,6 +3666,7 @@ function startCloudQrPoll(db) {
 }
 
 async function requestCloudBotInit(db) {
+  if (isDemoMode()) return { ok: false, error: "Cloud Pulse Bot is disabled in Marketer Demo builds." };
   const schoolId = getSchoolId(db);
   const apiBase  = getApiBase();
   const token    = getSyncToken(db);
@@ -3689,6 +3702,7 @@ async function requestCloudBotInit(db) {
 }
 
 async function checkCloudBotStatus(db) {
+  if (isDemoMode()) return { status: 'offline' };
   const schoolId = getSchoolId(db);
   const apiBase  = getApiBase();
   const token    = getSyncToken(db);
@@ -3708,6 +3722,7 @@ async function checkCloudBotStatus(db) {
  * Called by the "Re-pair WhatsApp Number" button in the desktop app.
  */
 async function requestCloudBotReset(db) {
+  if (isDemoMode()) return { ok: false, error: "Cloud Pulse Bot is disabled in Marketer Demo builds." };
   const schoolId = getSchoolId(db);
   const apiBase  = getApiBase();
   const token    = getSyncToken(db);
@@ -3741,6 +3756,7 @@ async function requestCloudBotReset(db) {
 }
 
 async function activateCloud(options = {}) {
+  if (isDemoMode()) return { ok: false, error: "Cloud activation is disabled in Marketer Demo builds." };
   const db = database.getDb();
   const schoolCloudId = options.schoolCloudId || getSchoolId(db);
 
