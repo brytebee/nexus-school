@@ -16,6 +16,7 @@ Thumbs.db
 
 # User data / local database
 *.sqlite
+!assets/demo-seed/demo-seed.sqlite
 *.sqlite-journal
 *.sqlite-wal
 identity.json

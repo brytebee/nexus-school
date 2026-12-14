@@ -61,14 +61,27 @@ if (!existingFlavorApk) {
       `-PNEXUS_KEY_PASSWORD=${process.env.ANDROID_KEY_PASSWORD}`
     );
   }
-  try {
-    execSync(`${gradlewCmd} ${gradleTask} ${signingArgs.join(' ')}`.trim(), {
-      cwd: androidDir,
-      stdio: 'inherit',
-      shell: isWin,
-      env: { ...process.env },
-    });
-  } catch (err) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      console.log(`⚙️  [Release Guard] Running ${gradleTask} (attempt ${attempt}/2)...`);
+      execSync(`${gradlewCmd} ${gradleTask} ${signingArgs.join(' ')}`.trim(), {
+        cwd: androidDir,
+        stdio: 'inherit',
+        shell: isWin,
+        env: { ...process.env },
+      });
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) {
+        console.warn(`⚠️ [Release Guard] Transient Gradle error on attempt ${attempt}; retrying in 10s...`);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10000);
+      }
+    }
+  }
+  if (lastErr) {
     console.error(`❌ [Release Guard] Failed to compile Android APK (${gradleTask}).`);
     process.exit(1);
   }
