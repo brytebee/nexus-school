@@ -1,8 +1,8 @@
-const { flipFuses, FuseVersion, FuseV1Options } = require('@electron/fuses');
 const path = require('path');
 const fs = require('fs');
 
 module.exports = async function(context) {
+  const { flipFuses, FuseVersion, FuseV1Options } = await import('@electron/fuses');
   const { appOutDir, packager } = context;
   const platform = packager.platform.name;
   

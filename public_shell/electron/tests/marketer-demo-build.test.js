@@ -289,7 +289,7 @@ describe('Marketer Demo Build Gating', () => {
       expect(stuProd.blocking).toEqual([]);
       expect(stuProd.demoCapInfo).toBeNull();
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      try { fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch (_) {}
     }
   });
 });
