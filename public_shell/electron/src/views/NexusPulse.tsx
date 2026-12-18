@@ -1573,7 +1573,7 @@ export function NexusPulse() {
                   { id: 'risk',       label: 'I have read and understood the data protection considerations and internet connectivity requirements.' },
                   { id: 'permission', label: 'I confirm that our school is permitted by its proprietor/board to store and communicate student data online.' },
                   { id: 'controller', label: 'I accept full responsibility as the Data Controller under Nigerian law for my school\u2019s use of Nexus Pulse Cloud.' },
-                  { id: 'processor',  label: 'I understand that Nexus Infrastructure Ltd. acts as a technology processor only and does not bear liability for school data usage.' },
+                  { id: 'processor',  label: 'I understand that Greencode Infrastructure Limited (RC: 10070666), operator of Nexus OS, acts strictly as a Data Processor and does not bear liability for school data usage.' },
                   {
                     id: 'dpa',
                     label: (
@@ -1588,7 +1588,19 @@ export function NexusPulse() {
                           }}
                           style={{ color: 'var(--accent)', textDecoration: 'underline', cursor: 'pointer' }}
                         >
-                          Nexus Data Processing Agreement (DPA)
+                          Data Processing Agreement (DPA)
+                        </a>{' '}
+                        and{' '}
+                        <a
+                          href="#"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            window.electronAPI?.send?.('shell:openExternal', 'https://nexusos.com.ng/legal/privacy');
+                          }}
+                          style={{ color: 'var(--accent)', textDecoration: 'underline', cursor: 'pointer' }}
+                        >
+                          Privacy Policy
                         </a>
                         {' '}governing automated parent messaging.
                       </>
