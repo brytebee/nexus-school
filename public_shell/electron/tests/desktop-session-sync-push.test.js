@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const database = require('../node_modules/@nexus/engine/src/database.js');
 const {
+  pushSchoolDelta,
   pushClassesToWebsite,
   pushStaffRosterToWebsite,
   reconcileStaffPullData,
@@ -110,5 +111,51 @@ describe('Canonical 2026/2027 default & desktop active period sync push', () => 
     const warnings = db.prepare(`SELECT * FROM sync_warnings WHERE device_id = 'CLOUD_PULL'`).all();
     expect(warnings.length).toBeGreaterThanOrEqual(1);
     expect(warnings[0].mismatched_subject).toContain('grade:Mathematics:');
+  });
+
+  it('includes total_adjustments, online_settled, and fee_status in pushSchoolDelta and forwards financialSnapshot to website', async () => {
+    db.exec(`
+      DELETE FROM fee_adjustments;
+      DELETE FROM fee_transactions;
+      DELETE FROM student_fees;
+    `);
+    db.prepare(`INSERT INTO students (id, name, class_name, parent_phone, is_active) VALUES ('STU-FIN-1', 'Ada Obi', 'Grade 1', '08012345678', 1)`).run();
+    db.prepare(`INSERT INTO students (id, name, class_name, parent_phone, is_active) VALUES ('STU-FIN-2', 'Waived Kid', 'Grade 1', '08012345679', 1)`).run();
+    db.prepare(`INSERT INTO student_fees (student_id, academic_session, term, total_billed, total_paid, status) VALUES ('STU-FIN-1', '2026/2027', 'Second Term', 50000, 40000, 'partial')`).run();
+    db.prepare(`INSERT INTO student_fees (student_id, academic_session, term, total_billed, total_paid, status) VALUES ('STU-FIN-2', '2026/2027', 'Second Term', 0, 0, 'cleared')`).run();
+    db.prepare(`INSERT INTO fee_adjustments (student_id, academic_session, term, adjustment_type, amount) VALUES ('STU-FIN-2', '2026/2027', 'Second Term', 'scholarship', 50000)`).run();
+    db.prepare(`INSERT INTO fee_transactions (student_id, academic_session, term, amount, payment_method, reference_number) VALUES ('STU-FIN-1', '2026/2027', 'Second Term', 15000, 'paystack', 'PAY-TEST-1')`).run();
+    db.prepare(`INSERT INTO fee_transactions (student_id, academic_session, term, amount, payment_method, reference_number) VALUES ('STU-FIN-1', '2026/2027', 'Second Term', 25000, 'cash', 'MAN-TEST-1')`).run();
+
+    const calls = [];
+    globalThis.fetch = vi.fn(async (url, opts) => {
+      calls.push({ url, body: opts?.body ? JSON.parse(opts.body) : null });
+      return new Response(JSON.stringify({ ok: true, synced_at: '2026-12-19T08:00:00Z' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const res = await pushSchoolDelta();
+    expect(res.ok).toBe(true);
+
+    const pushCall = calls.find((c) => c.url.endsWith('/api/sync/push'));
+    expect(pushCall).toBeTruthy();
+    const stu1 = pushCall.body.delta.students.find((s) => s.id === 'STU-FIN-1');
+    const stu2 = pushCall.body.delta.students.find((s) => s.id === 'STU-FIN-2');
+    expect(stu1.online_settled).toBe(15000);
+    expect(stu1.fee_status).toBe('partial');
+    expect(stu2.total_adjustments).toBe(50000);
+    expect(stu2.fee_status).toBe('cleared');
+
+    const finCall = calls.find((c) => c.url.endsWith('/api/sync/financials'));
+    expect(finCall).toBeTruthy();
+    expect(finCall.body.academicSession).toBe('2026/2027');
+    expect(finCall.body.term).toBe('Second Term');
+    expect(finCall.body.totalAdjustments).toBe(50000);
+    expect(finCall.body.onlinePaidTotal).toBe(15000);
+    expect(finCall.body.manualPaidTotal).toBe(25000);
+    expect(finCall.body.onlineByStudent['STU-FIN-1']).toBe(15000);
+    expect(finCall.body.adjustmentsByStudent['STU-FIN-2']).toBe(50000);
   });
 });

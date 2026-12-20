@@ -1,3 +1,22 @@
+## What's New in v1.2.17
+
+This release delivers **Persistent OS-UUID Hardware Fingerprinting, OTP-Verified Connect Cloud Device Re-Binding, Main-Account Fee Bucket Allocation Tracking (Tuition / PTF Levy / PACs), Multi-Subaccount Expansion, Result Studio Upload Retries, and Greencode Infrastructure Limited Legal Alignment**.
+
+### 🔐 Licensing, Hardware Binding & Connect Cloud Reliability
+- **OS-UUID Hardware Anchoring**: Anchored `getHardwareFingerprint()` on the machine's persistent OS UUID (`IOPlatformUUID` on macOS, `MachineGuid` on Windows, `/etc/machine-id` on Linux) instead of volatile Wi-Fi/SoftAP/iBridge MAC lists (`ap1`, `en6`, Private Wi-Fi Address rotation, USB-C Ethernet adapters). Retained legacy MAC-hash fallback matching so existing `v1.2.16` deployments upgrade without false lockouts.
+- **Connect Cloud OTP Loop Eliminated**: `sync:cloud-connect` and `sync:cloud-bootstrap` now always send the machine's live fingerprint rather than stale SQLite `app_settings.hardware_id` values (including after Cloud Vault DB restores), and `refreshLicenseStatusFromDisk()` verifies hardware binding before clearing lock state.
+
+### 💳 Financial Hub & Main-Account Bucket Tracking
+- **Tuition, PTF Levy & PACs Breakdown (`@nexus/engine 1.0.50`)**: Added `feeBuckets.js` classification and Main Bucket Allocation cards across both the Desktop Financial Hub and LAN Admin Dashboard (`/api/fees/summary`, `/api/admin/finance/summary`) so proprietors can remit PTF and PACs portions cleanly from single-account settlements.
+- **Expanded Subaccount Support**: Raised the Paystack subaccount ceiling from 3 to 8 slots across Desktop IPC and Financial Hub setup, plus aligned cloud fee push fields for `fees` and `extras`.
+
+### 📊 Result Studio, Sync & Legal Attribution
+- **Partial Publish Failure Visibility & Upload Retries**: Surfaced `failedStudents` on Result Studio batch publish alongside Cloudinary retry-with-backoff, and aggregated published `results_summary` from both `student_records` and `ils_records`.
+- **Global Attendance Denominator Sync**: Pushed school-wide global attendance denominators cleanly in `sync-worker.js`.
+- **Corporate Attribution**: Updated NexusPulse legal entity references to Greencode Infrastructure Limited.
+
+---
+
 ## What's New in v1.2.08
 
 This release delivers the **Arm-Priority Fee Structure Resolution Engine, Safe Scholarship & Fee Adjustment Recalculation, Un-Armed Fallback Preservation, and WhatsApp Pulse Bot Billing Accuracy**.

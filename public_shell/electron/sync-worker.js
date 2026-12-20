@@ -202,6 +202,7 @@ async function pushSchoolDelta() {
            COALESCE(sf.prior_arrears, 0) as prior_arrears,
            COALESCE(sf.total_paid, 0) as total_paid,
            COALESCE(sf.total_billed - sf.total_paid, 0) as fee_balance,
+           sf.status as fee_status,
            COALESCE(adv.advance_balance, 0) as advance_balance,
            COALESCE(adj.total_adjustments, 0) as total_adjustments
     FROM students s
@@ -221,6 +222,38 @@ async function pushSchoolDelta() {
     ) adj ON adj.student_id = s.id
     WHERE COALESCE(s.is_active, 1) = 1
   `).all(termConfig.academic_session, termConfig.term, termConfig.academic_session, termConfig.term);
+
+  const onlineSettledMap = new Map();
+  let manualPaidTotal = 0;
+  try {
+    const onlineRows = db.prepare(`
+      SELECT student_id, COALESCE(SUM(amount), 0) AS online_settled
+      FROM fee_transactions
+      WHERE academic_session = ? AND term = ?
+        AND (
+          payment_method IN ('paystack', 'online')
+          OR reference_number LIKE 'PAY-%'
+          OR note LIKE '%Paystack%'
+        )
+      GROUP BY student_id
+    `).all(termConfig.academic_session, termConfig.term);
+    for (const r of onlineRows) {
+      if (r?.student_id) {
+        onlineSettledMap.set(r.student_id, Math.max(0, Number(r.online_settled || 0)));
+      }
+    }
+    const manualRow = db.prepare(`
+      SELECT COALESCE(SUM(amount), 0) AS manual_paid
+      FROM fee_transactions
+      WHERE academic_session = ? AND term = ?
+        AND (
+          payment_method IN ('cash', 'transfer', 'pos', 'bank_teller')
+          AND (reference_number NOT LIKE 'PAY-%' OR reference_number IS NULL)
+          AND (note IS NULL OR note NOT LIKE '%Paystack%')
+        )
+    `).get(termConfig.academic_session, termConfig.term);
+    manualPaidTotal = Math.max(0, Number(manualRow?.manual_paid || 0));
+  } catch (_) {}
 
   const studentPayload = students.map((st) => {
     // Query published result summary for active term from real SQLite tables (only when published)
@@ -341,6 +374,10 @@ async function pushSchoolDelta() {
       prior_arrears: st.prior_arrears || 0,
       total_paid: st.total_paid,
       fee_balance: st.fee_balance,
+      fee_status: st.fee_status || null,
+      online_settled: onlineSettledMap.has(st.id)
+        ? Math.min(Number(st.total_paid || 0), onlineSettledMap.get(st.id))
+        : 0,
       total_adjustments: st.total_adjustments || 0,
       advance_balance: st.advance_balance || 0,
       results_summary: resultsSummary,
@@ -537,6 +574,73 @@ async function pushSchoolDelta() {
   }
 
   persistSyncedFeatureFlags(db, json.features, "push");
+
+  // Best-effort sync of term-scoped adjustments & Paystack/manual split directly to school-website
+  try {
+    const websiteRow = db.prepare("SELECT value FROM app_settings WHERE key = 'school_website_url'").get();
+    const explicitWebsiteUrl = (websiteRow?.value || process.env.SCHOOL_WEBSITE_URL || "").trim().replace(/\/+$/, "");
+    if (explicitWebsiteUrl) {
+      let webSyncToken = "";
+      try {
+        const tokRow = db.prepare("SELECT value FROM app_settings WHERE key = 'school_website_sync_token'").get();
+        if (tokRow?.value) webSyncToken = tokRow.value.trim();
+      } catch (_) {}
+      if (!webSyncToken) {
+        webSyncToken = process.env.SCHOOL_WEBSITE_SYNC_TOKEN || syncToken;
+      }
+
+      const adjustmentsByStudent = {};
+      const onlineByStudent = {};
+      let totalAdjustments = 0;
+      let onlinePaidTotal = 0;
+      for (const p of studentPayload) {
+        if (p.total_adjustments > 0) {
+          adjustmentsByStudent[p.id] = p.total_adjustments;
+          totalAdjustments += p.total_adjustments;
+        }
+        if (p.online_settled > 0) {
+          onlineByStudent[p.id] = p.online_settled;
+          onlinePaidTotal += p.online_settled;
+        }
+      }
+
+      let bucketBreakdown = null;
+      let feeStructureWeightsByClass = null;
+      try {
+        if (typeof database.computeFeeBucketBreakdown === 'function') {
+          bucketBreakdown = database.computeFeeBucketBreakdown(db, {
+            academic_session: termConfig.academic_session,
+            term: termConfig.term,
+          });
+        }
+        if (typeof database.getFeeStructureWeightsByClass === 'function') {
+          feeStructureWeightsByClass = database.getFeeStructureWeightsByClass(db, termConfig.term);
+        }
+      } catch (_) {}
+
+      await fetch(`${explicitWebsiteUrl}/api/sync/financials`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-sync-token": webSyncToken,
+          "x-nexus-sync-token": webSyncToken,
+        },
+        body: JSON.stringify({
+          schoolCloudId: schoolId,
+          ...(portalSlug ? { slug: portalSlug, portal_slug: portalSlug } : {}),
+          academicSession: termConfig.academic_session,
+          term: termConfig.term,
+          totalAdjustments,
+          onlinePaidTotal,
+          manualPaidTotal,
+          adjustmentsByStudent,
+          onlineByStudent,
+          ...(bucketBreakdown ? { bucketBreakdown } : {}),
+          ...(feeStructureWeightsByClass ? { feeStructureWeightsByClass } : {}),
+        }),
+      }).catch(() => {});
+    }
+  } catch (_) {}
 
   return { ok: true, count: studentPayload.length, synced_at: json.synced_at };
 }

@@ -190,6 +190,11 @@ export function FinancialHub() {
     online_paid?: number;
     total_adjustments?: number;
     net_billable?: number;
+    bucket_breakdown?: {
+      tuition: { billed: number; collected: number; outstanding: number };
+      ptf: { billed: number; collected: number; outstanding: number };
+      pacs: { billed: number; collected: number; outstanding: number };
+    };
   } | null>(null);
   const [searchVal, setSearchVal] = useState('');
   const [adjMatchedStudents, setAdjMatchedStudents] = useState<{ id: string; name: string; class_name: string }[]>([]);
@@ -2732,12 +2737,12 @@ export function FinancialHub() {
               </div>
 
               {/* Card 8: Status Breakdown */}
-              <div style={{ minWidth:'260px', flexShrink:0, scrollSnapAlign:'start', background:'linear-gradient(135deg, rgba(168,85,247,0.12), rgba(15,23,42,0.6))', border:'1px solid rgba(168,85,247,0.25)', borderRadius:'14px', padding:'18px 20px', display:'flex', flexDirection:'column', justifyContent:'space-between' }}>
+              <div style={{ minWidth:'280px', flexShrink:0, scrollSnapAlign:'start', background:'linear-gradient(135deg, rgba(168,85,247,0.12), rgba(15,23,42,0.6))', border:'1px solid rgba(168,85,247,0.25)', borderRadius:'14px', padding:'18px 20px', display:'flex', flexDirection:'column', justifyContent:'space-between' }}>
                 <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
                   <span style={{ fontSize:'11px', fontWeight:700, textTransform:'uppercase', color:'#c084fc', letterSpacing:'0.5px' }}>Status Breakdown</span>
                   <span style={{ fontSize:'16px' }}>📊</span>
                 </div>
-                <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr 1fr', gap:'8px', marginTop:'10px', textAlign:'center' }}>
+                <div style={{ display:'grid', gridTemplateColumns:'repeat(4, 1fr)', gap:'8px', marginTop:'10px', textAlign:'center' }}>
                   <div>
                     <div style={{ fontSize:'10px', color:'#4ade80', fontWeight:700 }}>Cleared</div>
                     <div style={{ fontSize:'18px', fontWeight:800, color:'#fff', fontFamily:'var(--font-mono)' }}>{dbSummary?.cleared || 0}</div>
@@ -2750,9 +2755,49 @@ export function FinancialHub() {
                     <div style={{ fontSize:'10px', color:'#f87171', fontWeight:700 }}>Unpaid</div>
                     <div style={{ fontSize:'18px', fontWeight:800, color:'#fff', fontFamily:'var(--font-mono)' }}>{dbSummary?.unpaid || 0}</div>
                   </div>
+                  <div>
+                    <div style={{ fontSize:'10px', color:'#94a3b8', fontWeight:700 }}>Unbilled</div>
+                    <div style={{ fontSize:'18px', fontWeight:800, color:'#cbd5e1', fontFamily:'var(--font-mono)' }}>
+                      {Math.max(0, (dbSummary?.total || 0) - ((dbSummary?.cleared || 0) + (dbSummary?.partial || 0) + (dbSummary?.unpaid || 0)))}
+                    </div>
+                  </div>
                 </div>
                 <div style={{ fontSize:'11px', color:'rgba(192,132,252,0.8)', marginTop:'6px', textAlign:'center' }}>
                   {dbSummary?.total || 0} active student profiles
+                </div>
+              </div>
+
+              {/* Card 9: Main Account Bucket Allocation (Tuition · PTF · PACs) */}
+              <div style={{ minWidth:'290px', flexShrink:0, scrollSnapAlign:'start', background:'linear-gradient(135deg, rgba(14,165,233,0.14), rgba(15,23,42,0.65))', border:'1px solid rgba(56,189,248,0.3)', borderRadius:'14px', padding:'18px 20px', display:'flex', flexDirection:'column', justifyContent:'space-between' }}>
+                <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                  <span style={{ fontSize:'11px', fontWeight:700, textTransform:'uppercase', color:'#38bdf8', letterSpacing:'0.5px' }}>Main Bucket Allocation</span>
+                  <span style={{ fontSize:'16px' }}>🏛️</span>
+                </div>
+                <div style={{ display:'flex', flexDirection:'column', gap:'5px', marginTop:'8px', fontSize:'12px' }}>
+                  <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                    <span style={{ color:'#cbd5e1', fontWeight:600 }}>Tuition</span>
+                    <span style={{ fontFamily:'var(--font-mono)', fontWeight:700, color:'#6ee7b7' }}>
+                      ₦{fmt(dbSummary?.bucket_breakdown?.tuition?.collected || 0)}
+                      <span style={{ fontSize:'10px', color:'rgba(148,163,184,0.85)', fontWeight:500 }}> / ₦{fmt(dbSummary?.bucket_breakdown?.tuition?.billed || 0)}</span>
+                    </span>
+                  </div>
+                  <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                    <span style={{ color:'#cbd5e1', fontWeight:600 }}>PTF Levy</span>
+                    <span style={{ fontFamily:'var(--font-mono)', fontWeight:700, color:'#7dd3fc' }}>
+                      ₦{fmt(dbSummary?.bucket_breakdown?.ptf?.collected || 0)}
+                      <span style={{ fontSize:'10px', color:'rgba(148,163,184,0.85)', fontWeight:500 }}> / ₦{fmt(dbSummary?.bucket_breakdown?.ptf?.billed || 0)}</span>
+                    </span>
+                  </div>
+                  <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                    <span style={{ color:'#cbd5e1', fontWeight:600 }}>PACs</span>
+                    <span style={{ fontFamily:'var(--font-mono)', fontWeight:700, color:'#c4b5fd' }}>
+                      ₦{fmt(dbSummary?.bucket_breakdown?.pacs?.collected || 0)}
+                      <span style={{ fontSize:'10px', color:'rgba(148,163,184,0.85)', fontWeight:500 }}> / ₦{fmt(dbSummary?.bucket_breakdown?.pacs?.billed || 0)}</span>
+                    </span>
+                  </div>
+                </div>
+                <div style={{ fontSize:'10px', color:'rgba(125,211,252,0.8)', marginTop:'6px' }}>
+                  Settled to Main Account for owner disbursement
                 </div>
               </div>
             </div>
@@ -4460,15 +4505,15 @@ export function FinancialHub() {
                   <button 
                     id="btn-fees-add-account" 
                     onClick={() => {
-                      if (bankAccounts.length >= 3) return;
+                      if (bankAccounts.length >= 8) return;
                       setBankAccounts(p => [...p,{bank:'',number:'',name:'',paystack_verified:false}]);
                     }} 
-                    disabled={bankAccounts.length >= 3}
+                    disabled={bankAccounts.length >= 8}
                     className="small-btn" 
-                    style={{ padding:'4px 8px', fontSize:'10px', opacity: bankAccounts.length >= 3 ? 0.5 : 1, cursor: bankAccounts.length >= 3 ? 'not-allowed' : 'pointer' }}
-                    title={bankAccounts.length >= 3 ? "Maximum 3 accounts reached" : ""}
+                    style={{ padding:'4px 8px', fontSize:'10px', opacity: bankAccounts.length >= 8 ? 0.5 : 1, cursor: bankAccounts.length >= 8 ? 'not-allowed' : 'pointer' }}
+                    title={bankAccounts.length >= 8 ? "Maximum 8 accounts reached" : ""}
                   >
-                    {bankAccounts.length >= 3 ? "Max 3 Accounts" : "+ Add Bank"}
+                    {bankAccounts.length >= 8 ? "Max 8 Accounts" : "+ Add Bank"}
                   </button>
                 </div>
                 

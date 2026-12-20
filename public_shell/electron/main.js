@@ -49,6 +49,12 @@ const bonjour = new Bonjour();
 const feeCalculator = require("./src/lib/fee-calculator");
 const paystackService = require("./paystack-service.js");
 const { toDisplayTier } = require("./src/tierDisplay.js");
+const {
+  getHardwareFingerprint,
+  getLegacyHardwareFingerprint,
+  doesTokenHardwareMatch,
+  evaluateDiskLicenseToken,
+} = require("./src/lib/hardwareFingerprint.js");
 const receiptGenerator = require('./receipt-generator.js');
 const { generateTablePdf } = require('./table-pdf-generator.js');
 const resultDispatcher = (() => {
@@ -203,19 +209,27 @@ function refreshLicenseStatusFromDisk() {
     if (!fsMod.existsSync(lp)) return false;
 
     const token = fsMod.readFileSync(lp, 'utf-8').trim();
-    const payload = verifyNexusToken(token);
-    if (payload && payload.school_id) {
-      const normalisedTier = (payload.tier || '').toLowerCase();
+    const evalRes = evaluateDiskLicenseToken(token, verifyNexusToken, toDisplayTier);
+    if (!evalRes.ok && evalRes.reason === 'hardware_mismatch') {
+      licenseStatus = {
+        locked: true,
+        message: 'License is bound to a different device. Contact support.',
+        reason: 'hardware_mismatch',
+      };
+      console.warn('[License] refreshLicenseStatusFromDisk rejected token: hardware_mismatch');
+      return false;
+    }
+    if (evalRes.ok && evalRes.payload && evalRes.payload.school_id) {
       licenseStatus = {
         locked: false,
         message: 'VALID',
-        tier: toDisplayTier(normalisedTier),
-        student_count: payload.student_cap || 9999,
-        licensed_terms: payload.licensed_terms || [],
+        tier: evalRes.tier,
+        student_count: evalRes.payload.student_cap || 9999,
+        licensed_terms: evalRes.payload.licensed_terms || [],
         needs_activation: false,
       };
       if (typeof setSchoolLicense === 'function') {
-        try { setSchoolLicense({ payload: JSON.stringify(payload) }); } catch (_) {}
+        try { setSchoolLicense({ payload: JSON.stringify(evalRes.payload) }); } catch (_) {}
       }
       console.log(`[License] Refreshed status from disk: ${licenseStatus.tier} (${licenseStatus.student_count} students, locked=false)`);
       return true;
@@ -781,35 +795,8 @@ ipcMain.handle("app-settings:set", (event, { key, value }) => {
  *
  * Payload: { slug: string; email: string; hardware_id?: string }
  */
-function getHardwareFingerprint() {
-    const cpus = os.cpus();
-    const isVirtualName = name => /^(utun|tun|tap|veth|docker|br-|bridge|vbox|vmnet|e1000g|awdl|llw|p2p)/i.test(name);
-    const ifaces = os.networkInterfaces();
-    const macs = Object.entries(ifaces)
-        .filter(([name]) => !isVirtualName(name))
-        .flatMap(([, list]) => list || [])
-        .filter(i => i && !i.internal && i.mac && i.mac !== '00:00:00:00:00:00')
-        .map(i => i.mac.toLowerCase())
-        .sort();
-
-    // Fallback: if all interfaces were filtered out, accept internal/any non-zero mac
-    const finalMacs = macs.length > 0
-        ? macs
-        : Object.values(ifaces)
-            .flat()
-            .filter(i => i && i.mac && i.mac !== '00:00:00:00:00:00')
-            .map(i => i.mac.toLowerCase())
-            .sort();
-
-    return crypto.createHash('sha256').update((cpus[0]?.model || '') + finalMacs.join('-')).digest('hex');
-}
-
-function getStoredHardwareId(db, explicitHwId) {
+function resolveLiveHardwareId(explicitHwId) {
     if (explicitHwId) return explicitHwId;
-    try {
-        const hwRow = db.prepare("SELECT value FROM app_settings WHERE key = 'hardware_id'").get();
-        if (hwRow?.value) return hwRow.value;
-    } catch (_) {}
     try {
         return getHardwareFingerprint();
     } catch (_) {}
@@ -819,7 +806,7 @@ function getStoredHardwareId(db, explicitHwId) {
 ipcMain.handle("sync:cloud-bootstrap", async (_event, { slug, email, hardwareId, action, otpCode }) => {
     const isDev = !app.isPackaged || process.env.NODE_ENV !== 'production';
     const db = ensureDatabaseInitialized();
-    const hwId = getStoredHardwareId(db, hardwareId);
+    const hwId = resolveLiveHardwareId(hardwareId);
 
     if (!slug || !email) {
         return { ok: false, reason: 'missing_fields', message: 'Slug and email are required.' };
@@ -829,6 +816,17 @@ ipcMain.handle("sync:cloud-bootstrap", async (_event, { slug, email, hardwareId,
     if (bootstrapRes.fail) return bootstrapRes.fail;
     const bootstrapData = bootstrapRes.bootstrapData;
     if (action === 'request_otp') return bootstrapData;
+
+    try {
+        const evalRes = evaluateDiskLicenseToken(bootstrapData.license_token, verifyNexusToken, toDisplayTier);
+        if (!evalRes.ok && evalRes.reason === 'hardware_mismatch') {
+            return {
+                ok: false,
+                reason: 'hardware_mismatch',
+                message: 'The server returned a license bound to another device. Please ensure nexus-api is updated or use a Migration PIN.',
+            };
+        }
+    } catch (_) {}
 
     // ── Persist license token ──────────────────────────────────────────
     try {
@@ -899,8 +897,8 @@ ipcMain.handle('sync:cloud-connect-request-otp', async (_event, { slug, email })
         return { ok: false, reason: 'missing_fields', message: 'Slug and admin email are required.' };
     }
     const isDev = !app.isPackaged || process.env.NODE_ENV !== 'production';
-    const db = ensureDatabaseInitialized();
-    const hwId = getStoredHardwareId(db);
+    ensureDatabaseInitialized();
+    const hwId = resolveLiveHardwareId();
     const res = await postBootstrapWithFallback({ slug, email, hwId, isDev, action: 'request_otp' });
     if (res.fail) return res.fail;
     return res.bootstrapData;
@@ -919,11 +917,22 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
     let db = ensureDatabaseInitialized();
 
     // ── 1. Bootstrap (OTP-verified) ───────────────────────────────────────────
-    const hwId = getStoredHardwareId(db);
+    const hwId = resolveLiveHardwareId();
 
     const bootstrapRes = await postBootstrapWithFallback({ slug, email, hwId, isDev, action: 'verify', otpCode: cleanOtp });
     if (bootstrapRes.fail) return bootstrapRes.fail;
     const { bootstrapData, successfulBase } = bootstrapRes;
+
+    try {
+        const evalRes = evaluateDiskLicenseToken(bootstrapData.license_token, verifyNexusToken, toDisplayTier);
+        if (!evalRes.ok && evalRes.reason === 'hardware_mismatch') {
+            return {
+                ok: false,
+                reason: 'hardware_mismatch',
+                message: 'The server issued a license bound to an older device ID. Please deploy the updated nexus-api server or migrate this license.',
+            };
+        }
+    } catch (_) {}
 
     // Persist bootstrap metadata (mirror sync:cloud-bootstrap behaviour)
     try {
@@ -6630,6 +6639,12 @@ ipcMain.handle("fees:get-summary", (event, { academic_session, term, search = ""
     `).get(...sumParams);
 
     const net_billable = summary ? Math.max(0, (summary.total_billed || 0) - (summary.total_adjustments || 0)) : 0;
+    const bucket_breakdown = database.computeFeeBucketBreakdown(db, {
+      academic_session,
+      term,
+      search,
+      class_name,
+    });
     const fallback = {
       outstanding: 0,
       prior_outstanding: 0,
@@ -6642,9 +6657,10 @@ ipcMain.handle("fees:get-summary", (event, { academic_session, term, search = ""
       manual_paid: 0,
       online_paid: 0,
       total_adjustments: 0,
-      net_billable: 0
+      net_billable: 0,
+      bucket_breakdown
     };
-    return { ok: true, data: summary ? { ...fallback, ...summary, net_billable } : fallback };
+    return { ok: true, data: summary ? { ...fallback, ...summary, net_billable, bucket_breakdown } : fallback };
   } catch (err) {
     console.error("[Fees] get-summary error:", err);
     return { ok: false, error: err.message, data: { outstanding: 0, cleared: 0, partial: 0, unpaid: 0, total: 0 } };
@@ -7204,9 +7220,9 @@ ipcMain.handle("fees:save-settings", async (event, patch) => {
   try {
     const db = database.getDb();
     
-    // Enforce max 3 bank accounts limit
-    if (patch.bank_accounts && patch.bank_accounts.length > 3) {
-      return { ok: false, error: "Maximum of 3 settlement accounts is allowed." };
+    // Enforce max 8 bank accounts limit
+    if (patch.bank_accounts && patch.bank_accounts.length > 8) {
+      return { ok: false, error: "Maximum of 8 settlement accounts is allowed." };
     }
 
     let schoolName = "Nexus School Extension";
@@ -11373,7 +11389,9 @@ function createWindow() {
           try {
             const token   = fs.readFileSync(licensePath, 'utf-8').trim();
             const payload = verifyNexusToken(token);
-            _silverActivationCreds = { token, hwId: hardwareId, schoolId: payload.school_id, sysConfPath };
+            const hwMatch = doesTokenHardwareMatch(payload.hardware_id);
+            const runtimeHardwareId = hwMatch.matchedViaLegacy ? hwMatch.legacyHardwareId : hardwareId;
+            _silverActivationCreds = { token, hwId: runtimeHardwareId, schoolId: payload.school_id, sysConfPath };
 
             // 2b. Tier allowlist — must be one of the four canonical values.
             const VALID_TIERS = ['standalone', 'silver', 'gold', 'diamond'];
@@ -11387,8 +11405,8 @@ function createWindow() {
                 reason: 'invalid_tier',
               };
 
-            // 3. Hardware binding check
-            } else if (payload.hardware_id && payload.hardware_id !== hardwareId) {
+            // 3. Hardware binding check (supports OS-UUID + seamless legacy v1.2.16 MAC migration)
+            } else if (!hwMatch.matched) {
               licenseStatus = { locked: true, message: 'License is bound to a different device. Contact support.', reason: 'hardware_mismatch' };
 
             // 4. Provisional (not yet hardware-bound) — allow but prompt
@@ -11457,8 +11475,8 @@ function createWindow() {
                       tier: 'Standalone'
                     };
                   } else {
-                    _scheduleStandaloneCheckin(token, hardwareId, payload.school_id, sysConfPath, lastCheckin);
-                    _scheduleStandaloneActivation(token, hardwareId, payload.school_id, sysConfPath);
+                    _scheduleStandaloneCheckin(token, runtimeHardwareId, payload.school_id, sysConfPath, lastCheckin);
+                    _scheduleStandaloneActivation(token, runtimeHardwareId, payload.school_id, sysConfPath);
                   }
                 }
               } else {
@@ -11518,7 +11536,7 @@ function createWindow() {
                         };
                         effectiveStatus = 'expired';
                       } else {
-                        _scheduleSilverActivation(token, hardwareId, payload.school_id, sysConfPath);
+                        _scheduleSilverActivation(token, runtimeHardwareId, payload.school_id, sysConfPath);
                       }
                     }
                   }
@@ -11546,7 +11564,7 @@ function createWindow() {
 
                     // 7. Schedule heartbeat for Gold/Diamond (non-blocking)
                     if (tier === 'gold' || tier === 'diamond') {
-                      _scheduleHeartbeat(token, hardwareId, payload.school_id, sysConfPath);
+                      _scheduleHeartbeat(token, runtimeHardwareId, payload.school_id, sysConfPath);
                     }
                   }
                 }
