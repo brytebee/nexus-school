@@ -224,7 +224,38 @@ async function pushSchoolDelta() {
   `).all(termConfig.academic_session, termConfig.term, termConfig.academic_session, termConfig.term);
 
   const onlineSettledMap = new Map();
+  const termFeesByStudent = new Map();
   let manualPaidTotal = 0;
+  try {
+    const allTermFeeRows = db.prepare(`
+      SELECT sf.student_id, sf.academic_session, sf.term,
+             COALESCE(sf.total_billed, 0) AS total_billed,
+             COALESCE(sf.term_billed, 0) AS term_billed,
+             COALESCE(sf.prior_arrears, 0) AS prior_arrears,
+             COALESCE(sf.total_paid, 0) AS total_paid,
+             COALESCE(sf.total_billed - sf.total_paid, 0) AS fee_balance,
+             sf.status AS fee_status
+      FROM student_fees sf
+      INNER JOIN students s ON s.id = sf.student_id
+      WHERE COALESCE(s.is_active, 1) = 1
+    `).all();
+    for (const row of allTermFeeRows) {
+      if (!row?.student_id || !row?.term || !row?.academic_session) continue;
+      const key = `${String(row.term).trim()} ${String(row.academic_session).trim()}`;
+      const map = termFeesByStudent.get(row.student_id) || {};
+      map[key] = {
+        academic_session: String(row.academic_session).trim(),
+        term: String(row.term).trim(),
+        total_billed: Number(row.total_billed || 0),
+        term_billed: Number(row.term_billed || 0),
+        prior_arrears: Number(row.prior_arrears || 0),
+        total_paid: Number(row.total_paid || 0),
+        fee_balance: Number(row.fee_balance || 0),
+        fee_status: row.fee_status || null,
+      };
+      termFeesByStudent.set(row.student_id, map);
+    }
+  } catch (_) {}
   try {
     const onlineRows = db.prepare(`
       SELECT student_id, COALESCE(SUM(amount), 0) AS online_settled
@@ -375,6 +406,7 @@ async function pushSchoolDelta() {
       total_paid: st.total_paid,
       fee_balance: st.fee_balance,
       fee_status: st.fee_status || null,
+      term_fees: termFeesByStudent.get(st.id) || {},
       online_settled: onlineSettledMap.has(st.id)
         ? Math.min(Number(st.total_paid || 0), onlineSettledMap.get(st.id))
         : 0,
