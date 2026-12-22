@@ -41,6 +41,11 @@ const nexusAPI = {
         ipcRenderer.removeAllListeners('fee-adjustment-csv-loaded');
         ipcRenderer.on('fee-adjustment-csv-loaded', (_event, v) => callback(v));
     },
+    processPriorArrearsCSV:   (filePath) => ipcRenderer.send('process-prior-arrears-csv', filePath),
+    onPriorArrearsCSVLoaded:  (callback) => {
+        ipcRenderer.removeAllListeners('prior-arrears-csv-loaded');
+        ipcRenderer.on('prior-arrears-csv-loaded', (_event, v) => callback(v));
+    },
     // Activity Log
     getActivityLog: (opts) => ipcRenderer.invoke('activity-log:get', opts),
     validateCSVDryRun: (data) => ipcRenderer.invoke('validate-csv-dry-run', data),
@@ -209,6 +214,13 @@ const nexusAPI = {
         markSessionSettled:    (data)   => ipcRenderer.invoke('fees:mark-session-settled',   data),
         exportRosterCsv:       (params) => ipcRenderer.invoke('fees:export-roster-csv',      params),
         dryRunRecoveryPulse:   (params) => ipcRenderer.invoke('fees:dry-run-recovery-pulse', params),
+        getArrears:            (params) => ipcRenderer.invoke('fees:get-arrears',            params),
+        upsertPriorArrears:    (data)   => ipcRenderer.invoke('fees:upsert-prior-arrears',   data),
+        setStaffChild:         (data)   => ipcRenderer.invoke('fees:set-staff-child',        data),
+    },
+    policies: {
+        get:  ()      => ipcRenderer.invoke('policies:get'),
+        save: (patch) => ipcRenderer.invoke('policies:save', patch),
     },
     // Global export utilities (available to all views)
     export: {

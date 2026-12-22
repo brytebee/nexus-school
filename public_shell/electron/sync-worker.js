@@ -200,6 +200,7 @@ async function pushSchoolDelta() {
            COALESCE(sf.total_billed, 0) as total_billed,
            COALESCE(sf.term_billed, 0) as term_billed,
            COALESCE(sf.prior_arrears, 0) as prior_arrears,
+           COALESCE(s.is_staff_child, 0) as is_staff_child,
            COALESCE(sf.total_paid, 0) as total_paid,
            COALESCE(sf.total_billed - sf.total_paid, 0) as fee_balance,
            sf.status as fee_status,
@@ -403,6 +404,7 @@ async function pushSchoolDelta() {
       total_billed: st.total_billed,
       term_billed: st.term_billed || 0,
       prior_arrears: st.prior_arrears || 0,
+      is_staff_child: Number(st.is_staff_child || 0) === 1,
       total_paid: st.total_paid,
       fee_balance: st.fee_balance,
       fee_status: st.fee_status || null,
@@ -439,12 +441,25 @@ async function pushSchoolDelta() {
     `).all();
   } catch (_) {}
 
-  // 4. Gather Fee Settings (FinancialHub settings)
+  // 4. Gather Fee Settings (FinancialHub settings) + Extensible school_policies
   let feeSettingsPayload = null;
   try {
     const fsRow = db.prepare("SELECT value FROM app_settings WHERE key = 'fee_settings'").get();
     if (fsRow?.value) {
       feeSettingsPayload = JSON.parse(fsRow.value);
+    }
+  } catch (_) {}
+  try {
+    const spRow = db.prepare("SELECT value FROM app_settings WHERE key = 'school_policies'").get();
+    if (spRow?.value) {
+      const parsedPolicies = JSON.parse(spRow.value);
+      feeSettingsPayload = {
+        ...(feeSettingsPayload || {}),
+        policies: parsedPolicies,
+        ...(parsedPolicies?.fees?.allow_manual_receipts !== undefined
+          ? { allow_manual_receipts: Boolean(parsedPolicies.fees.allow_manual_receipts) }
+          : {}),
+      };
     }
   } catch (_) {}
 

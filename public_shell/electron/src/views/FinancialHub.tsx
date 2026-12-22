@@ -19,6 +19,7 @@ interface RosterRow {
   total_paid: number;
   balance: number;
   prior_balance?: number;
+  is_staff_child?: number | boolean;
   status: 'cleared' | 'partial' | 'unpaid';
   next_due_date: string;
 }
@@ -161,7 +162,21 @@ export function FinancialHub() {
   const Swal       = (window as any).Swal;
 
   // ── Active tab ────────────────────────────────────────────────────────────
-  const [activeTab, setActiveTab] = useState<'dashboard'|'roster'|'structure'|'adjustments'|'receipts'|'online-payments'|'import'|'optional-orders'|'student-extras'|'pulse-reports'>('roster');
+  const [activeTab, setActiveTab] = useState<'dashboard'|'roster'|'arrears'|'structure'|'adjustments'|'receipts'|'online-payments'|'import'|'optional-orders'|'student-extras'|'pulse-reports'>('roster');
+
+  // ── Arrears (Previous Debts) & School Policies state ──────────────────────
+  const [arrearsRows, setArrearsRows] = useState<any[]>([]);
+  const [arrearsKpis, setArrearsKpis] = useState({ total_brought_forward: 0, total_recovered: 0, total_remaining: 0, owing_count: 0 });
+  const [arrearsLoading, setArrearsLoading] = useState(false);
+  const [arrearsSearch, setArrearsSearch] = useState('');
+  const [arrearsModalOpen, setArrearsModalOpen] = useState(false);
+  const [arrearsForm, setArrearsForm] = useState<{ student_id: string; name: string; amount: string; note: string }>({ student_id: '', name: '', amount: '', note: '' });
+  const [savingArrears, setSavingArrears] = useState(false);
+  const [policyAllocationMode, setPolicyAllocationMode] = useState<'pro_rata'|'priority_waterfall'>('pro_rata');
+  const [policyStaffEnabled, setPolicyStaffEnabled] = useState(false);
+  const [policyStaffDiscountPct, setPolicyStaffDiscountPct] = useState('0');
+  const [policyStaffExemptPtf, setPolicyStaffExemptPtf] = useState(true);
+  const [policyAllowArrears, setPolicyAllowArrears] = useState(true);
 
   // ── Fee Pulse Audit Reports State ──────────────────────────────────────────
   const [pulseBatches, setPulseBatches] = useState<any[]>([]);
@@ -262,7 +277,7 @@ export function FinancialHub() {
   const [rejectingR,   setRejectingR]   = useState(false);
 
   // ── Record Payment (Diamond) ──────────────────────────────────────────────
-  const [payStudent,   setPayStudent]   = useState<{ id: string; name: string; total_billed?: number; total_paid?: number; balance?: number; prior_balance?: number }|null>(null);
+  const [payStudent,   setPayStudent]   = useState<{ id: string; name: string; total_billed?: number; term_billed?: number; prior_arrears?: number; total_paid?: number; balance?: number; prior_balance?: number; is_staff_child?: boolean; class_name?: string }|null>(null);
   const [payAmount,    setPayAmount]    = useState('');
   const [payMethod,    setPayMethod]    = useState('cash');
   const [payRef,       setPayRef]       = useState('');
@@ -320,6 +335,7 @@ export function FinancialHub() {
     structure:  { loading: false, result: null },
     payment:    { loading: false, result: null },
     adjustment: { loading: false, result: null },
+    arrears:    { loading: false, result: null },
   });
 
   // ── Setup Guard & CSV Review states ───────────────────────────────────────
@@ -328,7 +344,7 @@ export function FinancialHub() {
   const [setupGuardMessage, setSetupGuardMessage] = useState('');
   const [csvReviewOpen, setCsvReviewOpen] = useState(false);
   const [csvReviewResult, setCsvReviewResult] = useState<any>(null);
-  const [pendingFeeCSV, setPendingFeeCSV] = useState<{ file: any; type: 'structure'|'payment'|'adjustment' } | null>(null);
+  const [pendingFeeCSV, setPendingFeeCSV] = useState<{ file: any; type: 'structure'|'payment'|'adjustment'|'arrears' } | null>(null);
 
   // ── Phase 7: Online Payment Sessions ─────────────────────────────────────
   const [paymentSessions,     setPaymentSessions]     = useState<any[]>([]);
@@ -386,7 +402,7 @@ export function FinancialHub() {
   const [seLoadingCatalog,  setSeLoadingCatalog]  = useState(false);
 
 
-  const handleFeeCSV = (type: 'structure' | 'payment' | 'adjustment') => {
+  const handleFeeCSV = (type: 'structure' | 'payment' | 'adjustment' | 'arrears') => {
     const api = (window as any).electronAPI;
     const input = document.createElement('input');
     input.type = 'file';
@@ -400,11 +416,13 @@ export function FinancialHub() {
         structure:  'onFeeStructureCSVLoaded',
         payment:    'onFeePaymentCSVLoaded',
         adjustment: 'onFeeAdjustmentCSVLoaded',
+        arrears:    'onPriorArrearsCSVLoaded',
       };
       const senders: Record<string, string> = {
         structure:  'processFeeStructureCSV',
         payment:    'processFeePaymentCSV',
         adjustment: 'processFeeAdjustmentCSV',
+        arrears:    'processPriorArrearsCSV',
       };
 
       api?.[listeners[type]]?.((res: { count: number; error: string | null; blocking?: any[]; warnings?: string[]; setupCheck?: any }) => {
@@ -498,6 +516,7 @@ export function FinancialHub() {
           structure: 'fee-structure',
           payment: 'fee-payment',
           adjustment: 'fee-adjustment',
+          arrears: 'prior-arrears',
         };
         const dryRun = await (window as any).nexusAPI?.validateCSVDryRun?.({ filePath: file.path, type: csvTypeMap[type] });
         if (dryRun && (dryRun.blocking?.length > 0 || dryRun.normalizable?.length > 0)) {
@@ -525,6 +544,7 @@ export function FinancialHub() {
       structure: 'processFeeStructureCSV',
       payment: 'processFeePaymentCSV',
       adjustment: 'processFeeAdjustmentCSV',
+      arrears: 'processPriorArrearsCSV',
     };
     setCsvImportStatus(prev => ({ ...prev, [type]: { loading: true, result: null } }));
     api?.[senders[type]]?.(file.path);
@@ -1019,6 +1039,52 @@ export function FinancialHub() {
       setStructItems(Array.isArray(data) ? data : []);
     } catch (e) { console.error(e); } finally { setLoadingStruct(false); }
   }, [structClass]);
+
+  const loadArrears = useCallback(async () => {
+    const api = (window as any).electronAPI?.fees?.getArrears;
+    if (!api) return;
+    setArrearsLoading(true);
+    try {
+      const res = await api({ academic_session: sessionRef.current, term: termRef.current, search: arrearsSearch });
+      if (res?.ok) {
+        setArrearsRows(res.data || []);
+        setArrearsKpis(res.kpis || { total_brought_forward: 0, total_recovered: 0, total_remaining: 0, owing_count: 0 });
+      }
+    } finally {
+      setArrearsLoading(false);
+    }
+  }, [arrearsSearch]);
+
+  useEffect(() => {
+    if (activeTab === 'arrears') loadArrears();
+  }, [activeTab, selectedSession, selectedTerm, loadArrears]);
+
+  const handleSavePriorArrears = async () => {
+    const api = (window as any).electronAPI?.fees?.upsertPriorArrears;
+    if (!api || !arrearsForm.student_id.trim()) return;
+    const amt = Math.max(0, Math.round(Number(arrearsForm.amount) || 0));
+    setSavingArrears(true);
+    try {
+      const res = await api({
+        student_id: arrearsForm.student_id.trim(),
+        academic_session: sessionRef.current,
+        term: termRef.current,
+        prior_arrears: amt,
+        note: arrearsForm.note.trim(),
+      });
+      if (res?.ok) {
+        showIndicator(`✅ Saved old debt (₦${fmt(amt)}) for ${arrearsForm.name || arrearsForm.student_id}`);
+        setArrearsModalOpen(false);
+        setArrearsForm({ student_id: '', name: '', amount: '', note: '' });
+        loadArrears();
+        doLoadRoster(sessionRef.current, termRef.current, rosterPage, searchQuery, statusFilter, classFilterRef.current);
+      } else {
+        showIndicator(`❌ ${res?.error || 'Failed to save old debt'}`);
+      }
+    } finally {
+      setSavingArrears(false);
+    }
+  };
 
   useEffect(() => { if (activeTab === 'structure') loadStructure(); }, [activeTab, structClass]);
 
@@ -2008,6 +2074,14 @@ export function FinancialHub() {
       setAllowManualPayments(s.allow_manual_payments !== false);
       setAllowCustomPayments(s.allow_custom_payments !== false);
       setAllowManualReceipts(s.allow_manual_receipts !== false);
+      const sp = s.school_policies?.fees;
+      if (sp) {
+        setPolicyAllocationMode(sp.allocation_mode === 'priority_waterfall' ? 'priority_waterfall' : 'pro_rata');
+        setPolicyStaffEnabled(Boolean(sp.staff_child_policy?.enabled));
+        setPolicyStaffDiscountPct(String(sp.staff_child_policy?.tuition_discount_percent ?? 0));
+        setPolicyStaffExemptPtf(Array.isArray(sp.staff_child_policy?.exempt_buckets) ? sp.staff_child_policy.exempt_buckets.includes('ptf') : true);
+        setPolicyAllowArrears(sp.allow_prior_arrears_onboarding !== false);
+      }
       const thresh = Number(s.fee_gate_threshold)||0;
       setGateEnabled(s.fee_gate_enabled !== false);
       setGateMode(thresh===0 && s.fee_gate_mode==='fixed' ? 'any' : (s.fee_gate_mode||'fixed'));
@@ -2060,7 +2134,22 @@ export function FinancialHub() {
         fallback_email:     fallbackEmail.trim(),
       };
       patch.fee_shield_enabled = shieldEnabled; patch.fee_shield_mode = shieldMode;
+      patch.allow_manual_receipts = allowManualReceipts;
       const res = await window.electronAPI.fees.saveSettings(patch);
+      try {
+        await (window as any).electronAPI?.policies?.save?.({
+          fees: {
+            allocation_mode: policyAllocationMode,
+            allow_manual_receipts: allowManualReceipts,
+            allow_prior_arrears_onboarding: policyAllowArrears,
+            staff_child_policy: {
+              enabled: policyStaffEnabled,
+              exempt_buckets: policyStaffExemptPtf ? ['ptf'] : [],
+              tuition_discount_percent: Math.min(100, Math.max(0, Number(policyStaffDiscountPct) || 0)),
+            },
+          },
+        });
+      } catch (_) {}
       if (res?.ok) {
         // Re-fetch settings so newly assigned bank account IDs are reflected in state
         try {
@@ -2515,8 +2604,8 @@ export function FinancialHub() {
         >
           📊 Dashboard
         </button>
-        {(['roster','structure','adjustments'] as const).map(tab => {
-          const labels = { roster:'📋 Fee Roster', structure:'🏗️ Fee Structure', adjustments:'🎓 Adjustments' };
+        {(['roster','arrears','structure','adjustments'] as const).map(tab => {
+          const labels = { roster:'📋 Fee Roster', arrears:'⏳ Arrears', structure:'🏗️ Fee Structure', adjustments:'🎓 Adjustments' };
           return (
             <button
               key={tab}
@@ -3057,7 +3146,7 @@ export function FinancialHub() {
                           <td style={{ textAlign:'center', fontSize:'12px' }}>{fmtDate(due as string)}</td>
                           {/* Actions */}
                           <td style={{ textAlign:'center', whiteSpace:'nowrap' }} onClick={e => e.stopPropagation()}>
-                            <button onClick={() => { setPayStudent({id:row.student_id, name:row.name, total_billed: row.total_billed, total_paid: row.total_paid, balance: bal, prior_balance: row.prior_balance || 0}); setPayAmount(''); setPayRef(''); setPayNote(''); setPayMethod('cash'); setHoldAdvanceExcess(true); }} className="small-btn btn-record-payment" style={{ fontSize:'11px', padding:'4px 10px', marginRight:'4px', background:'rgba(0,229,255,0.08)', color:'var(--accent)', borderColor:'rgba(0,229,255,0.3)' }}>+Pay</button>
+                            <button onClick={() => { setPayStudent({id:row.student_id, name:row.name, total_billed: row.total_billed, term_billed: row.term_billed, prior_arrears: row.prior_arrears, total_paid: row.total_paid, balance: bal, prior_balance: row.prior_balance || 0, is_staff_child: Boolean(row.is_staff_child), class_name: row.class_name}); setPayAmount(''); setPayRef(''); setPayNote(''); setPayMethod('cash'); setHoldAdvanceExcess(true); }} className="small-btn btn-record-payment" style={{ fontSize:'11px', padding:'4px 10px', marginRight:'4px', background:'rgba(0,229,255,0.08)', color:'var(--accent)', borderColor:'rgba(0,229,255,0.3)' }}>+Pay</button>
                             <button onClick={() => openLedger(row.student_id, row.name)} className="small-btn btn-view-ledger" style={{ fontSize:'11px', padding:'4px 10px', background:'rgba(255,255,255,0.05)', color:'var(--text-dim)', borderColor:'var(--glass-border)' }}>Ledger</button>
                           </td>
                           {/* Expand chevron */}
@@ -3143,6 +3232,146 @@ export function FinancialHub() {
         )}
 
         {/* ══ TAB: FEE STRUCTURE ══ */}
+        {activeTab === 'arrears' && (
+          <div id="fees-tab-arrears" style={{ flex:1, overflowY:'auto', padding:'20px 24px', display:'flex', flexDirection:'column', gap:'18px' }}>
+            <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', flexWrap:'wrap', gap:'12px' }}>
+              <div>
+                <h3 style={{ margin:0, fontSize:'17px', fontWeight:700 }}>⏳ Previous Debts &amp; Arrears</h3>
+                <p style={{ margin:'4px 0 0', fontSize:'12px', color:'var(--text-dim)' }}>
+                  Opening balances brought forward from before onboarding. Payments clear <strong>0. Previous Debt</strong> before current-term Tuition, PACs (ILS), and PTF Levy.
+                </p>
+              </div>
+              <div style={{ display:'flex', gap:'8px', flexWrap:'wrap' }}>
+                <button
+                  onClick={() => handleFeeCSV('arrears')}
+                  className="secondary-btn"
+                  style={{ fontSize:'12px', padding:'7px 14px' }}
+                >
+                  📥 Import Old Debts CSV
+                </button>
+                <button
+                  onClick={() => { setArrearsForm({ student_id:'', name:'', amount:'', note:'' }); setArrearsModalOpen(true); }}
+                  className="primary-btn"
+                  style={{ fontSize:'12px', padding:'7px 14px', background:'linear-gradient(135deg,#f59e0b,#d97706)', color:'#000', border:'none' }}
+                >
+                  + Add / Edit Old Debt
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fit,minmax(190px,1fr))', gap:'12px' }}>
+              {[
+                { label: 'Brought Forward', value: `₦${fmt(arrearsKpis.total_brought_forward)}`, color: '#f59e0b' },
+                { label: 'Recovered This Term', value: `₦${fmt(arrearsKpis.total_recovered)}`, color: '#4CAF50' },
+                { label: 'Remaining Owing', value: `₦${fmt(arrearsKpis.total_remaining)}`, color: '#FF5252' },
+                { label: 'Students Owing Previously', value: String(arrearsKpis.owing_count), color: '#00E5FF' },
+              ].map((kpi) => (
+                <div key={kpi.label} style={{ background:'rgba(255,255,255,0.03)', border:'1px solid rgba(255,255,255,0.08)', borderRadius:'10px', padding:'14px 16px' }}>
+                  <div style={{ fontSize:'11px', textTransform:'uppercase', letterSpacing:'0.05em', color:'var(--text-dim)', marginBottom:'6px' }}>{kpi.label}</div>
+                  <div style={{ fontSize:'20px', fontWeight:700, color:kpi.color }}>{kpi.value}</div>
+                </div>
+              ))}
+            </div>
+
+            <div style={{ display:'flex', gap:'10px', alignItems:'center' }}>
+              <input
+                type="text"
+                placeholder="Search student name, ID, admission no, or phone…"
+                value={arrearsSearch}
+                onChange={(e) => setArrearsSearch(e.target.value)}
+                className="modern-input"
+                style={{ flex:1, maxWidth:'420px', fontSize:'12px' }}
+              />
+              <button onClick={loadArrears} className="secondary-btn" style={{ fontSize:'12px', padding:'7px 14px' }}>
+                🔄 Refresh
+              </button>
+            </div>
+
+            <div style={{ overflowX:'auto', background:'rgba(255,255,255,0.02)', border:'1px solid rgba(255,255,255,0.07)', borderRadius:'10px' }}>
+              <table style={{ width:'100%', borderCollapse:'collapse', fontSize:'12px' }}>
+                <thead>
+                  <tr style={{ background:'rgba(255,255,255,0.04)', textAlign:'left', color:'var(--text-dim)', fontSize:'11px', textTransform:'uppercase' }}>
+                    <th style={{ padding:'10px 12px' }}>Student</th>
+                    <th style={{ padding:'10px 12px' }}>Class</th>
+                    <th style={{ padding:'10px 12px', textAlign:'right' }}>Old Debt</th>
+                    <th style={{ padding:'10px 12px', textAlign:'right' }}>Recovered</th>
+                    <th style={{ padding:'10px 12px', textAlign:'right' }}>Old Debt Left</th>
+                    <th style={{ padding:'10px 12px', textAlign:'right' }}>Current Term</th>
+                    <th style={{ padding:'10px 12px', textAlign:'right' }}>Prior-Term Bal</th>
+                    <th style={{ padding:'10px 12px', textAlign:'right' }}>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {arrearsLoading ? (
+                    <tr><td colSpan={8} style={{ padding:'24px', textAlign:'center', color:'var(--text-dim)' }}>Loading arrears ledger…</td></tr>
+                  ) : arrearsRows.length === 0 ? (
+                    <tr><td colSpan={8} style={{ padding:'24px', textAlign:'center', color:'var(--text-dim)' }}>No students currently carry previous debts or prior-term balances.</td></tr>
+                  ) : arrearsRows.map((row) => (
+                    <tr key={row.student_id} style={{ borderTop:'1px solid rgba(255,255,255,0.05)' }}>
+                      <td style={{ padding:'10px 12px' }}>
+                        <div style={{ fontWeight:600 }}>{row.name}</div>
+                        <div style={{ fontSize:'11px', color:'var(--text-dim)' }}>
+                          {row.student_id}{row.is_staff_child ? ' · 🎓 Staff Child' : ''}
+                        </div>
+                      </td>
+                      <td style={{ padding:'10px 12px' }}>{row.class_name}{row.class_arm ? ` ${row.class_arm}` : ''}</td>
+                      <td style={{ padding:'10px 12px', textAlign:'right', color:'#f59e0b', fontWeight:600 }}>₦{fmt(row.prior_arrears)}</td>
+                      <td style={{ padding:'10px 12px', textAlign:'right', color:'#4CAF50' }}>₦{fmt(row.prior_paid)}</td>
+                      <td style={{ padding:'10px 12px', textAlign:'right', color: row.prior_remaining > 0 ? '#FF5252' : '#4CAF50', fontWeight:600 }}>₦{fmt(row.prior_remaining)}</td>
+                      <td style={{ padding:'10px 12px', textAlign:'right' }}>₦{fmt(row.term_billed)}</td>
+                      <td style={{ padding:'10px 12px', textAlign:'right', color: row.prior_term_balance > 0 ? '#f59e0b' : 'var(--text-dim)' }}>₦{fmt(row.prior_term_balance)}</td>
+                      <td style={{ padding:'10px 12px', textAlign:'right', whiteSpace:'nowrap' }}>
+                        <button
+                          onClick={() => { setArrearsForm({ student_id: row.student_id, name: row.name, amount: String(row.prior_arrears || 0), note: '' }); setArrearsModalOpen(true); }}
+                          className="small-btn"
+                          style={{ fontSize:'11px', padding:'4px 9px', marginRight:'6px' }}
+                        >
+                          Edit
+                        </button>
+                        <button
+                          onClick={() => { setPayStudent({ id: row.student_id, name: row.name, total_billed: row.total_billed, term_billed: row.term_billed, prior_arrears: row.prior_arrears, total_paid: row.total_paid, balance: row.balance, prior_balance: row.prior_term_balance || 0, is_staff_child: Boolean(row.is_staff_child), class_name: row.class_name }); setPayAmount(''); setPayRef(''); setPayNote(''); setPayMethod('cash'); setHoldAdvanceExcess(true); }}
+                          className="small-btn"
+                          style={{ fontSize:'11px', padding:'4px 9px', background:'rgba(0,229,255,0.08)', color:'var(--accent)', borderColor:'rgba(0,229,255,0.3)' }}
+                        >
+                          +Pay
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {arrearsModalOpen && (
+              <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.65)', backdropFilter:'blur(6px)', zIndex:1050, display:'flex', alignItems:'center', justifyContent:'center' }}>
+                <div style={{ background:'var(--bg-panel)', border:'1px solid var(--glass-border)', borderRadius:'14px', padding:'24px 28px', width:'420px', maxWidth:'92vw' }}>
+                  <h3 style={{ margin:'0 0 12px', fontSize:'16px' }}>Set / Update Opening Old Debt</h3>
+                  <div style={{ display:'flex', flexDirection:'column', gap:'12px' }}>
+                    <div>
+                      <Lbl>Student ID</Lbl>
+                      <input type="text" className="modern-input" style={{ width:'100%' }} value={arrearsForm.student_id} onChange={(e) => setArrearsForm(f => ({ ...f, student_id: e.target.value }))} placeholder="e.g. STU001" />
+                    </div>
+                    <div>
+                      <Lbl>Opening Old Debt Amount (₦)</Lbl>
+                      <input type="number" min={0} className="modern-input" style={{ width:'100%' }} value={arrearsForm.amount} onChange={(e) => setArrearsForm(f => ({ ...f, amount: e.target.value }))} placeholder="e.g. 25000" />
+                    </div>
+                    <div>
+                      <Lbl>Audit Note / Reason</Lbl>
+                      <input type="text" className="modern-input" style={{ width:'100%' }} value={arrearsForm.note} onChange={(e) => setArrearsForm(f => ({ ...f, note: e.target.value }))} placeholder="e.g. Balance brought forward from 2025/2026 Third Term" />
+                    </div>
+                  </div>
+                  <div style={{ display:'flex', justifyContent:'flex-end', gap:'10px', marginTop:'18px' }}>
+                    <button className="secondary-btn" onClick={() => setArrearsModalOpen(false)}>Cancel</button>
+                    <button className="primary-btn" disabled={savingArrears || !arrearsForm.student_id.trim()} onClick={handleSavePriorArrears} style={{ background:'linear-gradient(135deg,#f59e0b,#d97706)', color:'#000', border:'none' }}>
+                      {savingArrears ? 'Saving…' : 'Save Old Debt'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         {activeTab === 'structure' && (
           <div id="fees-tab-structure" style={{ display:'flex', flexDirection:'column', flex:1, overflow:'hidden' }}>
             {/* Filter strip */}
@@ -3839,6 +4068,15 @@ export function FinancialHub() {
                   example: 'STU002 | 2025/2026 | First Term | scholarship | 15000 | 50% Tuition Waiver | Principal',
                   tplName: 'Nexus_FeeAdjustment_Template.csv',
                   tplContent: 'Student_ID,Academic_Session,Term,Adjustment_Type,Amount,Description,Approved_By\nSTU002,2025/2026,First Term,scholarship,15000,50% Tuition Waiver,Principal\n',
+                },
+                {
+                  key:   'arrears' as const,
+                  title: '⏳ Previous Debts (Opening Arrears)',
+                  desc:  'Import pre-onboarding old debts cleared first in the payment waterfall (Priority 0).',
+                  cols:  'Student_ID | Old_Debt_Amount | Note*',
+                  example: 'STU001 | 25000 | Brought forward from last session',
+                  tplName: 'Nexus_PriorArrears_Template.csv',
+                  tplContent: 'Student_ID,Old_Debt_Amount,Note\nSTU001,25000,Brought forward from last session\n',
                 },
               ] as const
             ).map(card => {
@@ -4841,6 +5079,40 @@ export function FinancialHub() {
                 </button>
               </div>
 
+              {/* ── Extensible School Policies (Progressive Visibility) ── */}
+              <div style={{ marginTop:'16px', padding:'14px', borderRadius:'10px', background:'rgba(0,229,255,0.04)', border:'1px solid rgba(0,229,255,0.18)', display:'flex', flexDirection:'column', gap:'10px' }}>
+                <div style={{ fontSize:'11px', fontWeight:700, textTransform:'uppercase', letterSpacing:'0.05em', color:'#00E5FF' }}>
+                  ⚙️ School Fee &amp; Allocation Policies
+                </div>
+                <div>
+                  <Lbl>Allocation Mode</Lbl>
+                  <select className="modern-input" style={{ width:'100%', fontSize:'12px' }} value={policyAllocationMode} onChange={e => setPolicyAllocationMode(e.target.value as 'pro_rata'|'priority_waterfall')}>
+                    <option value="pro_rata">Pro-Rata (Hamilton Split)</option>
+                    <option value="priority_waterfall">Priority Waterfall (0→1→2→3 ILS · 0→1→3 Non-ILS)</option>
+                  </select>
+                </div>
+                <label style={{ display:'flex', alignItems:'center', gap:'8px', fontSize:'12px', cursor:'pointer' }}>
+                  <input type="checkbox" checked={policyStaffEnabled} onChange={e => setPolicyStaffEnabled(e.target.checked)} style={{ accentColor:'#00E5FF' }} />
+                  Enable Staff Child Policy (PTF exemption / scholarship)
+                </label>
+                {policyStaffEnabled && (
+                  <div style={{ paddingLeft:'18px', display:'flex', flexDirection:'column', gap:'8px' }}>
+                    <label style={{ display:'flex', alignItems:'center', gap:'8px', fontSize:'12px', cursor:'pointer' }}>
+                      <input type="checkbox" checked={policyStaffExemptPtf} onChange={e => setPolicyStaffExemptPtf(e.target.checked)} style={{ accentColor:'#00E5FF' }} />
+                      Exempt staff children from PTF Levy
+                    </label>
+                    <div>
+                      <Lbl>Staff Child Tuition Discount (%)</Lbl>
+                      <input type="number" min={0} max={100} className="modern-input" style={{ width:'100%', fontSize:'12px' }} value={policyStaffDiscountPct} onChange={e => setPolicyStaffDiscountPct(e.target.value)} />
+                    </div>
+                  </div>
+                )}
+                <label style={{ display:'flex', alignItems:'center', gap:'8px', fontSize:'12px', cursor:'pointer' }}>
+                  <input type="checkbox" checked={policyAllowArrears} onChange={e => setPolicyAllowArrears(e.target.checked)} style={{ accentColor:'#00E5FF' }} />
+                  Allow Previous Debts (Opening Arrears) onboarding
+                </label>
+              </div>
+
             </div>
             {/* Save footer */}
             <div style={{ padding:'16px 20px', borderTop:'1px solid var(--glass-border)', flexShrink:0 }}>
@@ -5030,6 +5302,29 @@ export function FinancialHub() {
             <input type="hidden" id="payment-student-id" value={payStudent.id} />
             <div style={{ display:'flex', flexDirection:'column', gap:'14px' }}>
               <div><Lbl>Amount Paid (₦)</Lbl><input type="number" id="payment-amount" placeholder="e.g. 50000" min={1} value={payAmount} onChange={e => setPayAmount(e.target.value)} className="modern-input" style={{ width:'100%' }} /></div>
+
+              {/* Priority Waterfall Preview */}
+              {(() => {
+                const payNum = Math.max(0, Math.round(Number(payAmount) || 0));
+                if (payNum <= 0) return null;
+                const priorOwed = Math.max(0, Math.round(Number(payStudent?.prior_arrears || 0)));
+                const paidAlready = Math.max(0, Math.round(Number(payStudent?.total_paid || 0)));
+                const priorRemaining = Math.max(0, priorOwed - paidAlready);
+                const toPrior = Math.min(payNum, priorRemaining);
+                const toTerm = Math.max(0, payNum - toPrior);
+                const termOwed = Math.max(0, Math.round(Number(payStudent?.balance ?? 0)) - priorRemaining);
+                const toTermCapped = Math.min(toTerm, termOwed);
+                const excessAdv = Math.max(0, toTerm - termOwed);
+                if (priorRemaining <= 0 && excessAdv <= 0) return null;
+                return (
+                  <div style={{ background:'rgba(0,229,255,0.06)', border:'1px solid rgba(0,229,255,0.2)', borderRadius:'8px', padding:'8px 12px', fontSize:'11.5px', display:'flex', flexDirection:'column', gap:'4px' }}>
+                    <div style={{ fontWeight:700, color:'#00E5FF' }}>Allocation Preview (Waterfall)</div>
+                    {toPrior > 0 && <div>0. Previous Debt: <strong>₦{fmt(toPrior)}</strong></div>}
+                    {toTermCapped > 0 && <div>1–3. Current Term ({payStudent?.is_staff_child ? 'Staff Child — PTF exempt' : 'Tuition → PACs (ILS) → PTF'}): <strong>₦{fmt(toTermCapped)}</strong></div>}
+                    {excessAdv > 0 && <div style={{ color:'#4ade80' }}>→ Advance Credit: <strong>₦{fmt(excessAdv)}</strong></div>}
+                  </div>
+                );
+              })()}
 
               {/* Overpayment / Advance Credit Detector */}
               {(() => {

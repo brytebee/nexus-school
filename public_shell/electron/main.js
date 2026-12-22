@@ -34,6 +34,7 @@ const attendanceLib = require("./src/lib/attendance");
 const { startServer, setSchoolConfig, setSchoolLicense, setActivationStatus, revokeDevice, logActivity,
         handleCSVUpload, handleGradesCSVUpload, handleAttendanceCSVUpload, handleClassesCSVUpload,
         handleFeeStructureCSVUpload, handleFeePaymentCSVUpload, handleFeeAdjustmentCSVUpload,
+        handlePriorArrearsCSVUpload,
         validateCSVDryRun, clearData } = server;
 const address = require("address");
 const pulseBot     = require('./pulse-bot.js');
@@ -2515,13 +2516,8 @@ ipcMain.handle('fees:send-receipt-pdf', async (event, { studentId, txRef, txId }
     }
 
     // Path B: Manual payment (cash / transfer / POS / bank teller) — no payment session
-    const feeSettings = _parseFeeSettings(db);
-    let identity = {};
-    try { identity = JSON.parse(fs.readFileSync(identityFilePath, "utf8")); } catch (_) {}
-    const isGrandfathered = identity?.portalSlug === 'thepotters' || identity?.name?.toLowerCase()?.includes('potter');
-    const allowManualReceipts = feeSettings.allow_manual_receipts !== undefined
-        ? Boolean(feeSettings.allow_manual_receipts)
-        : isGrandfathered;
+    const policies = database.getSchoolPolicies(db);
+    const allowManualReceipts = Boolean(policies?.fees?.allow_manual_receipts);
 
     if (!allowManualReceipts) {
         return { ok: false, error: 'Automated WhatsApp receipts for manual entries are disabled for this school. Receipts are reserved for online Paystack payments.' };
@@ -6515,6 +6511,7 @@ ipcMain.handle("fees:get-roster", (event, { academic_session, term, limit = 15, 
         s.class_arm,
         s.parent_name,
         s.parent_phone,
+        COALESCE(s.is_staff_child, 0)                            AS is_staff_child,
         COALESCE(f.total_billed, 0)                              AS total_billed,
         COALESCE(f.term_billed, 0)                               AS term_billed,
         COALESCE(f.prior_arrears, 0)                             AS prior_arrears,
@@ -6844,13 +6841,8 @@ ipcMain.handle("fees:record-payment", async (event, { student_id, academic_sessi
 
     // Non-blocking receipt dispatch — UI gets { ok: true } immediately
     if (send_receipt === true) {
-      const feeSettings = _parseFeeSettings(db);
-      let identity = {};
-      try { identity = JSON.parse(fs.readFileSync(identityFilePath, "utf8")); } catch (_) {}
-      const isGrandfathered = identity?.portalSlug === 'thepotters' || identity?.name?.toLowerCase()?.includes('potter');
-      const allowManualReceipts = feeSettings.allow_manual_receipts !== undefined
-        ? Boolean(feeSettings.allow_manual_receipts)
-        : isGrandfathered;
+      const policies = database.getSchoolPolicies(db);
+      const allowManualReceipts = Boolean(policies?.fees?.allow_manual_receipts);
 
       if (!allowManualReceipts) {
         console.log("[Manual Receipt] Skipped: manual receipts are disabled for this school.");
@@ -7180,13 +7172,9 @@ ipcMain.handle("fees:get-settings", () => {
   try {
     const db = database.getDb();
     const settings = _parseFeeSettings(db);
-
-    let identity = {};
-    try { identity = JSON.parse(fs.readFileSync(identityFilePath, "utf8")); } catch (_) {}
-    const isGrandfathered = identity?.portalSlug === 'thepotters' || identity?.name?.toLowerCase()?.includes('potter');
-    settings.allow_manual_receipts = settings.allow_manual_receipts !== undefined
-      ? Boolean(settings.allow_manual_receipts)
-      : isGrandfathered;
+    const policies = database.getSchoolPolicies(db);
+    settings.allow_manual_receipts = Boolean(policies?.fees?.allow_manual_receipts);
+    settings.school_policies = policies;
     
     // Fetch bank accounts from DB
     const bankAccounts = db.prepare(`
@@ -7305,9 +7293,219 @@ ipcMain.handle("fees:save-settings", async (event, patch) => {
 
     const updated = { ...existingSettings, ...settingsPatch };
     db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('fee_settings', ?)").run(JSON.stringify(updated));
+    if (settingsPatch.allow_manual_receipts !== undefined) {
+      database.saveSchoolPolicies(db, { fees: { allow_manual_receipts: Boolean(settingsPatch.allow_manual_receipts) } }, currentAdminSession?.id || null);
+    }
     return { ok: true };
   } catch (err) {
     console.error("[Fees] save-settings error:", err);
+    return { ok: false, error: err.message };
+  }
+});
+
+/**
+ * policies:get — Retrieve extensible per-school policy document.
+ */
+ipcMain.handle("policies:get", () => {
+  try {
+    const db = database.getDb();
+    return { ok: true, data: database.getSchoolPolicies(db) };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+/**
+ * policies:save — Deep-merge patch into app_settings['school_policies'] with audit log.
+ */
+ipcMain.handle("policies:save", (_event, patch) => {
+  try {
+    const db = database.getDb();
+    const updated = database.saveSchoolPolicies(db, patch || {}, currentAdminSession?.id || null);
+    return { ok: true, data: updated };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+/**
+ * fees:get-arrears — List students with opening old debts (prior_arrears > 0) or prior-term balances.
+ */
+ipcMain.handle("fees:get-arrears", (_event, { academic_session, term, search = "" } = {}) => {
+  try {
+    const db = database.getDb();
+    let sess = academic_session;
+    let trm = term;
+    if (!sess || !trm) {
+      const cfg = db.prepare("SELECT academic_session, term FROM school_term_config LIMIT 1").get();
+      sess = sess || cfg?.academic_session || "";
+      trm = trm || cfg?.term || "";
+    }
+    const query = search ? `%${search}%` : "%";
+    const rows = db.prepare(`
+      SELECT
+        s.id AS student_id,
+        s.name,
+        s.admission_no,
+        s.class_name,
+        s.class_arm,
+        s.parent_name,
+        s.parent_phone,
+        COALESCE(s.is_staff_child, 0) AS is_staff_child,
+        COALESCE(f.prior_arrears, 0) AS prior_arrears,
+        COALESCE(f.term_billed, 0) AS term_billed,
+        COALESCE(f.total_billed, 0) AS total_billed,
+        COALESCE(f.total_paid, 0) AS total_paid,
+        COALESCE(f.status, 'unpaid') AS status,
+        COALESCE((
+          SELECT SUM(pf.total_billed - pf.total_paid)
+          FROM student_fees pf
+          WHERE pf.student_id = s.id
+            AND (TRIM(pf.academic_session) != TRIM(?) OR LOWER(TRIM(pf.term)) != LOWER(TRIM(?)))
+            AND (pf.total_billed - pf.total_paid) > 0
+        ), 0) AS prior_term_balance
+      FROM students s
+      LEFT JOIN student_fees f
+        ON f.student_id = s.id
+       AND TRIM(f.academic_session) = TRIM(?)
+       AND LOWER(TRIM(f.term)) = LOWER(TRIM(?))
+      WHERE COALESCE(s.is_active, 1) = 1
+        AND (
+          COALESCE(f.prior_arrears, 0) > 0
+          OR COALESCE((
+            SELECT SUM(pf.total_billed - pf.total_paid)
+            FROM student_fees pf
+            WHERE pf.student_id = s.id
+              AND (TRIM(pf.academic_session) != TRIM(?) OR LOWER(TRIM(pf.term)) != LOWER(TRIM(?)))
+              AND (pf.total_billed - pf.total_paid) > 0
+          ), 0) > 0
+        )
+        AND (s.name LIKE ? OR s.id LIKE ? OR s.admission_no LIKE ? OR s.parent_phone LIKE ?)
+      ORDER BY COALESCE(f.prior_arrears, 0) DESC, s.class_name ASC, s.name ASC
+    `).all(sess, trm, sess, trm, sess, trm, query, query, query, query);
+
+    let total_brought_forward = 0;
+    let total_recovered = 0;
+    let total_remaining = 0;
+    const students = rows.map((r) => {
+      const priorArrears = Math.max(0, Number(r.prior_arrears || 0));
+      const totalPaid = Math.max(0, Number(r.total_paid || 0));
+      const totalBilled = Math.max(0, Number(r.total_billed || 0));
+      const termBilled = Number(r.term_billed || 0) > 0 ? Number(r.term_billed) : Math.max(0, totalBilled - priorArrears);
+      const priorPaid = Math.min(totalPaid, priorArrears);
+      const priorRemaining = Math.max(0, priorArrears - priorPaid);
+      const priorTermBalance = Math.max(0, Number(r.prior_term_balance || 0));
+      total_brought_forward += priorArrears;
+      total_recovered += priorPaid;
+      total_remaining += priorRemaining + priorTermBalance;
+      return {
+        ...r,
+        is_staff_child: Number(r.is_staff_child || 0) === 1,
+        prior_arrears: priorArrears,
+        prior_paid: priorPaid,
+        prior_remaining: priorRemaining,
+        prior_term_balance: priorTermBalance,
+        term_billed: termBilled,
+        total_billed: totalBilled,
+        total_paid: totalPaid,
+        balance: Math.max(0, totalBilled - totalPaid),
+      };
+    });
+
+    return {
+      ok: true,
+      data: students,
+      kpis: { total_brought_forward, total_recovered, total_remaining, owing_count: students.length },
+      academic_session: sess,
+      term: trm,
+    };
+  } catch (err) {
+    return { ok: false, error: err.message, data: [], kpis: { total_brought_forward: 0, total_recovered: 0, total_remaining: 0, owing_count: 0 } };
+  }
+});
+
+/**
+ * fees:upsert-prior-arrears — Set/update a student's opening old debt with audit log note.
+ */
+ipcMain.handle("fees:upsert-prior-arrears", (_event, payload = {}) => {
+  try {
+    const db = database.getDb();
+    let { student_id, academic_session, term, prior_arrears, amount, note = "" } = payload;
+    if (!student_id) return { ok: false, error: "student_id is required." };
+    if (!academic_session || !term) {
+      const cfg = db.prepare("SELECT academic_session, term FROM school_term_config LIMIT 1").get();
+      academic_session = academic_session || cfg?.academic_session || "";
+      term = term || cfg?.term || "";
+    }
+    const amt = Math.max(0, Math.round(Number(prior_arrears ?? amount ?? 0)));
+    if (!Number.isFinite(amt) || amt < 0) return { ok: false, error: "Invalid prior arrears amount." };
+
+    let updated = null;
+    db.transaction(() => {
+      const existing = db.prepare(`
+        SELECT total_billed, COALESCE(term_billed, 0) AS term_billed, COALESCE(prior_arrears, 0) AS prior_arrears, total_paid
+        FROM student_fees
+        WHERE student_id = ? AND TRIM(academic_session) = TRIM(?) AND LOWER(TRIM(term)) = LOWER(TRIM(?))
+      `).get(student_id, academic_session, term);
+
+      const prevPrior = Math.max(0, Number(existing?.prior_arrears || 0));
+      const termBilled = existing
+        ? (Number(existing.term_billed || 0) > 0
+            ? Number(existing.term_billed)
+            : Math.max(0, Number(existing.total_billed || 0) - prevPrior))
+        : 0;
+      const totalBilled = termBilled + amt;
+      const totalPaid = Math.max(0, Number(existing?.total_paid || 0));
+      const status = feeCalculator.computeFeeStatus(totalBilled, totalPaid);
+
+      if (existing) {
+        db.prepare(`
+          UPDATE student_fees
+          SET term_billed = ?, prior_arrears = ?, total_billed = ?, status = ?, updated_at = datetime('now')
+          WHERE student_id = ? AND TRIM(academic_session) = TRIM(?) AND LOWER(TRIM(term)) = LOWER(TRIM(?))
+        `).run(termBilled, amt, totalBilled, status, student_id, academic_session, term);
+      } else {
+        db.prepare(`
+          INSERT INTO student_fees (student_id, academic_session, term, term_billed, prior_arrears, total_billed, total_paid, status, updated_at)
+          VALUES (?, ?, ?, 0, ?, ?, 0, ?, datetime('now'))
+        `).run(student_id, academic_session, term, amt, totalBilled, status);
+      }
+
+      db.prepare("UPDATE students SET fee_status = ? WHERE id = ?").run(status, student_id);
+      try {
+        db.prepare("INSERT INTO audit_logs (admin_id, action, target, details) VALUES (?, ?, ?, ?)").run(
+          currentAdminSession?.id || null,
+          "PRIOR_ARREARS_UPDATED",
+          `student_fees:${student_id}:${academic_session}:${term}`,
+          JSON.stringify({ previous_prior_arrears: prevPrior, new_prior_arrears: amt, term_billed: termBilled, total_billed: totalBilled, note: String(note || "").trim() })
+        );
+      } catch (_) {}
+
+      updated = { student_id, academic_session, term, prior_arrears: amt, term_billed: termBilled, total_billed: totalBilled, total_paid: totalPaid, status };
+    })();
+
+    return { ok: true, data: updated };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+/**
+ * fees:set-staff-child — Toggle student staff-child status and recalculate active term bill.
+ */
+ipcMain.handle("fees:set-staff-child", (_event, { student_id, is_staff_child, academic_session, term } = {}) => {
+  try {
+    const db = database.getDb();
+    if (!student_id) return { ok: false, error: "student_id is required." };
+    db.prepare("UPDATE students SET is_staff_child = ? WHERE id = ?").run(is_staff_child ? 1 : 0, student_id);
+    if (!academic_session || !term) {
+      const cfg = db.prepare("SELECT academic_session, term FROM school_term_config LIMIT 1").get();
+      academic_session = academic_session || cfg?.academic_session || "";
+      term = term || cfg?.term || "";
+    }
+    const recalc = database.recalculateStudentFeeRecord(db, student_id, academic_session, term);
+    return { ok: true, is_staff_child: Boolean(is_staff_child), recalculated: recalc };
+  } catch (err) {
     return { ok: false, error: err.message };
   }
 });
@@ -12352,6 +12550,27 @@ function createWindow() {
     handleFeeAdjustmentCSVUpload(filePath, (count, err) => {
       event.reply("fee-adjustment-csv-loaded", { count, error: err });
     });
+  });
+
+  ipcMain.on("process-prior-arrears-csv", (event, payload) => {
+    const filePath = typeof payload === 'string' ? payload : payload?.filePath;
+    const dryRun = typeof payload === 'object' && payload !== null ? !!payload.dry_run : false;
+    const db = database.getDb();
+    const guardCheck = assertSetupChain(db, 'term');
+    if (!guardCheck.ok) {
+      event.reply("prior-arrears-csv-loaded", { count: 0, error: guardCheck.error, setupCheck: guardCheck });
+      return;
+    }
+    handlePriorArrearsCSVUpload(filePath, (count, err, result) => {
+      event.reply("prior-arrears-csv-loaded", {
+        count,
+        error: err || null,
+        blocking: result?.blocking || [],
+        normalizable: result?.normalizable || [],
+        cleanCount: result?.cleanCount || count,
+        dry_run: result?.dry_run || false
+      });
+    }, dryRun);
   });
 
   ipcMain.handle('validate-csv-dry-run', async (event, { filePath, type }) => {

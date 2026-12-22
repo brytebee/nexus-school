@@ -111,14 +111,49 @@ function resolveBaseFeeStructureItems(db, className, classArm, term) {
 }
 
 /**
- * Recalculate student_fees.total_billed from base fee_structures + active extras - adjustments.
+ * Recalculate student_fees.total_billed from base fee_structures + active extras - adjustments,
+ * preserving any existing prior_arrears (total_billed = term_billed + prior_arrears).
  * Must be called inside an active transaction when paired with sibling fee mutations.
  */
 function recalculateStudentTotalBilled(db, studentId, academicSession, term) {
   if (!studentId || !academicSession || !term) return null;
 
-  const student = db.prepare('SELECT class_name, class_arm FROM students WHERE id = ?').get(studentId);
-  const baseFee = resolveBaseFeeTotal(db, student?.class_name, student?.class_arm, term);
+  let student = null;
+  try {
+    student = db.prepare('SELECT class_name, class_arm, COALESCE(is_staff_child, 0) AS is_staff_child FROM students WHERE id = ?').get(studentId);
+  } catch (_) {
+    student = db.prepare('SELECT class_name, class_arm FROM students WHERE id = ?').get(studentId);
+  }
+
+  let baseFee = resolveBaseFeeTotal(db, student?.class_name, student?.class_arm, term);
+  try {
+    const spRow = db.prepare("SELECT value FROM app_settings WHERE key = 'school_policies'").get();
+    if (spRow?.value) {
+      const schoolPolicies = require('@nexus/engine/src/schoolPolicies');
+      const feeBuckets = require('@nexus/engine/src/feeBuckets');
+      const policies = schoolPolicies.resolveSchoolPolicies(spRow.value);
+      const items = resolveBaseFeeStructureItems(db, student?.class_name, student?.class_arm, term);
+      let rawTuition = 0, rawPtf = 0, rawPacs = 0;
+      for (const item of items) {
+        const amt = Math.max(0, Number(item.amount) || 0);
+        if (amt <= 0) continue;
+        const b = feeBuckets.classifyFeeItemBucket(item.item_name);
+        if (b === 'ptf') rawPtf += amt;
+        else if (b === 'pacs') rawPacs += amt;
+        else rawTuition += amt;
+      }
+      let curriculumType = 'STANDARD_NIGERIAN';
+      try {
+        const cfg = db.prepare('SELECT curriculum_type FROM class_configs WHERE UPPER(TRIM(hierarchy_class)) = UPPER(TRIM(?))').get(student?.class_name || '');
+        if (cfg?.curriculum_type) curriculumType = cfg.curriculum_type;
+      } catch (_) {}
+      const adj = feeBuckets.applyPolicyToBuckets(
+        { tuition: rawTuition, ptf: rawPtf, pacs: rawPacs },
+        { policies, curriculumType, isStaffChild: Number(student?.is_staff_child || 0) === 1 }
+      );
+      baseFee = adj.tuition + adj.ptf + adj.pacs;
+    }
+  } catch (_) {}
 
   const extrasRow = db.prepare(`
     SELECT COALESCE(SUM(fe.amount), 0) as total
@@ -143,34 +178,64 @@ function recalculateStudentTotalBilled(db, studentId, academicSession, term) {
     adjFee = Number(adjRow?.total || 0);
   } catch (_) {}
 
-  const newTotalBilled = Math.max(0, baseFee + extrasFee - adjFee);
+  let existing = null;
+  let hasArrearsCols = true;
+  try {
+    existing = db.prepare(`
+      SELECT total_paid, COALESCE(prior_arrears, 0) AS prior_arrears FROM student_fees
+      WHERE student_id = ?
+        AND TRIM(academic_session) = TRIM(?)
+        AND LOWER(TRIM(term)) = LOWER(TRIM(?))
+    `).get(studentId, academicSession, term);
+  } catch (_) {
+    hasArrearsCols = false;
+    existing = db.prepare(`
+      SELECT total_paid FROM student_fees
+      WHERE student_id = ?
+        AND TRIM(academic_session) = TRIM(?)
+        AND LOWER(TRIM(term)) = LOWER(TRIM(?))
+    `).get(studentId, academicSession, term);
+  }
 
-  const existing = db.prepare(`
-    SELECT total_paid FROM student_fees
-    WHERE student_id = ?
-      AND TRIM(academic_session) = TRIM(?)
-      AND LOWER(TRIM(term)) = LOWER(TRIM(?))
-  `).get(studentId, academicSession, term);
-
+  const priorArrears = Math.max(0, Number(existing?.prior_arrears || 0));
+  const termBilled = Math.max(0, baseFee + extrasFee - adjFee);
+  const newTotalBilled = termBilled + priorArrears;
   const totalPaid = Number(existing?.total_paid || 0);
   const status = computeFeeStatus(newTotalBilled, totalPaid);
 
   if (existing) {
-    db.prepare(`
-      UPDATE student_fees
-      SET total_billed = ?, status = ?, updated_at = datetime('now')
-      WHERE student_id = ?
-        AND TRIM(academic_session) = TRIM(?)
-        AND LOWER(TRIM(term)) = LOWER(TRIM(?))
-    `).run(newTotalBilled, status, studentId, academicSession, term);
+    if (hasArrearsCols) {
+      db.prepare(`
+        UPDATE student_fees
+        SET term_billed = ?, total_billed = ?, prior_arrears = ?, status = ?, updated_at = datetime('now')
+        WHERE student_id = ?
+          AND TRIM(academic_session) = TRIM(?)
+          AND LOWER(TRIM(term)) = LOWER(TRIM(?))
+      `).run(termBilled, newTotalBilled, priorArrears, status, studentId, academicSession, term);
+    } else {
+      db.prepare(`
+        UPDATE student_fees
+        SET total_billed = ?, status = ?, updated_at = datetime('now')
+        WHERE student_id = ?
+          AND TRIM(academic_session) = TRIM(?)
+          AND LOWER(TRIM(term)) = LOWER(TRIM(?))
+      `).run(newTotalBilled, status, studentId, academicSession, term);
+    }
   } else {
-    db.prepare(`
-      INSERT INTO student_fees (student_id, academic_session, term, total_billed, total_paid, status, updated_at)
-      VALUES (?, ?, ?, ?, 0, ?, datetime('now'))
-    `).run(studentId, academicSession, term, newTotalBilled, status);
+    if (hasArrearsCols) {
+      db.prepare(`
+        INSERT INTO student_fees (student_id, academic_session, term, term_billed, prior_arrears, total_billed, total_paid, status, updated_at)
+        VALUES (?, ?, ?, ?, 0, ?, 0, ?, datetime('now'))
+      `).run(studentId, academicSession, term, termBilled, newTotalBilled, status);
+    } else {
+      db.prepare(`
+        INSERT INTO student_fees (student_id, academic_session, term, total_billed, total_paid, status, updated_at)
+        VALUES (?, ?, ?, ?, 0, ?, datetime('now'))
+      `).run(studentId, academicSession, term, newTotalBilled, status);
+    }
   }
 
-  return { baseFee, extrasFee, adjFee, totalBilled: newTotalBilled, totalPaid, status };
+  return { baseFee, extrasFee, adjFee, termBilled, priorArrears, totalBilled: newTotalBilled, totalPaid, status };
 }
 
 module.exports = {
