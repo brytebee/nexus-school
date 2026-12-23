@@ -73,6 +73,7 @@ describe('WhatsApp Fee Breakdown (Sprint 1)', () => {
 
     await sendFeeStatus(mockMsg, mockSession, null);
 
+    expect(repliedText).toContain('💳 *School Fee Status: 2025/26 1st Term*');
     expect(repliedText).toContain('Amara Obi');
     expect(repliedText).toContain('Chinedu Obi');
     expect(repliedText).toContain('Kelechi Obi');

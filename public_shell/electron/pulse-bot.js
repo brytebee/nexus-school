@@ -1208,6 +1208,20 @@ async function sendAttendance(msg, session, termOverride = null) {
   await msg.reply(text);
 }
 
+function _formatCompactSession(session) {
+  const clean = String(session || '').trim();
+  if (!clean) return '';
+  const m = clean.match(/^(\d{4})\/(\d{4})$/);
+  return m ? `${m[1]}/${m[2].slice(-2)}` : clean;
+}
+
+function _formatFeePeriodTitle(session, term) {
+  const compactSession = _formatCompactSession(session);
+  const cleanTerm = String(term || '').trim();
+  if (compactSession && cleanTerm) return `${compactSession} ${cleanTerm}`;
+  return compactSession || cleanTerm;
+}
+
 // ─── Fee Status Response ───────────────────────────────────────────────────────
 // Reads from the `student_fees` table (populated by the Financial Hub) so the
 // balance is always accurate — NOT from the stale `students.fee_status` text
@@ -1217,8 +1231,11 @@ async function sendFeeStatus(msg, session, matchable) {
   const { students, termConfig, schoolName } = session;
 
   const fmt = (n) => `₦${Number(n || 0).toLocaleString('en-NG')}`;
+  const feePeriodTitle = _formatFeePeriodTitle(termConfig?.academic_session, termConfig?.term);
 
-  let text = `💳 *Fee Status*\n_${termConfig.term}, ${termConfig.academic_session}_\n${DIV}\n\n`;
+  let text = feePeriodTitle
+    ? `💳 *School Fee Status: ${feePeriodTitle}*\n${DIV}\n\n`
+    : `💳 *School Fee Status*\n${DIV}\n\n`;
   let totalSiblingBalance = 0;
   const studentDetailsList = [];
 

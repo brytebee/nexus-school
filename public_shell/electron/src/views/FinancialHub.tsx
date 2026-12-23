@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useClassArms } from '../hooks/useClassArms';
 import { Combobox } from '../components/Combobox';
+import { StudentSearchPicker, SearchableStudent } from '../components/StudentSearchPicker';
 import { generateSessionsList } from '../lib/sessions';
 import { useTermConfig } from '../hooks/useTermConfig';
 import { applyInlineEdit, validatePaymentInput, validateRefundInput, validateBankAccounts } from '../lib/financialUtils';
@@ -171,6 +172,7 @@ export function FinancialHub() {
   const [arrearsSearch, setArrearsSearch] = useState('');
   const [arrearsModalOpen, setArrearsModalOpen] = useState(false);
   const [arrearsForm, setArrearsForm] = useState<{ student_id: string; name: string; amount: string; note: string }>({ student_id: '', name: '', amount: '', note: '' });
+  const [selectedArrearsStudent, setSelectedArrearsStudent] = useState<SearchableStudent | null>(null);
   const [savingArrears, setSavingArrears] = useState(false);
   const [policyAllocationMode, setPolicyAllocationMode] = useState<'pro_rata'|'priority_waterfall'>('pro_rata');
   const [policyStaffEnabled, setPolicyStaffEnabled] = useState(false);
@@ -317,7 +319,7 @@ export function FinancialHub() {
   const [installPlans,     setInstallPlans]     = useState<InstallPlan[]>([{ label:'', percent:0 }]);
   const [allowManualPayments, setAllowManualPayments] = useState(true);
   const [allowCustomPayments, setAllowCustomPayments] = useState(true);
-  const [allowManualReceipts, setAllowManualReceipts] = useState(true);
+  const [allowManualReceipts, setAllowManualReceipts] = useState(false);
   const [gateEnabled,      setGateEnabled]      = useState(true);
   const [gateMode,         setGateMode]         = useState<'any'|'fixed'|'percent'>('fixed');
   const [gateThreshold,    setGateThreshold]    = useState('');
@@ -1075,6 +1077,7 @@ export function FinancialHub() {
       if (res?.ok) {
         showIndicator(`✅ Saved old debt (₦${fmt(amt)}) for ${arrearsForm.name || arrearsForm.student_id}`);
         setArrearsModalOpen(false);
+        setSelectedArrearsStudent(null);
         setArrearsForm({ student_id: '', name: '', amount: '', note: '' });
         loadArrears();
         doLoadRoster(sessionRef.current, termRef.current, rosterPage, searchQuery, statusFilter, classFilterRef.current);
@@ -2073,7 +2076,7 @@ export function FinancialHub() {
       })) : [{ label:'', percent:0, max_occurrences: 1 }]);
       setAllowManualPayments(s.allow_manual_payments !== false);
       setAllowCustomPayments(s.allow_custom_payments !== false);
-      setAllowManualReceipts(s.allow_manual_receipts !== false);
+      setAllowManualReceipts(Boolean(s.allow_manual_receipts));
       const sp = s.school_policies?.fees;
       if (sp) {
         setPolicyAllocationMode(sp.allocation_mode === 'priority_waterfall' ? 'priority_waterfall' : 'pro_rata');
@@ -3250,7 +3253,7 @@ export function FinancialHub() {
                   📥 Import Old Debts CSV
                 </button>
                 <button
-                  onClick={() => { setArrearsForm({ student_id:'', name:'', amount:'', note:'' }); setArrearsModalOpen(true); }}
+                  onClick={() => { setSelectedArrearsStudent(null); setArrearsForm({ student_id:'', name:'', amount:'', note:'' }); setArrearsModalOpen(true); }}
                   className="primary-btn"
                   style={{ fontSize:'12px', padding:'7px 14px', background:'linear-gradient(135deg,#f59e0b,#d97706)', color:'#000', border:'none' }}
                 >
@@ -3322,7 +3325,22 @@ export function FinancialHub() {
                       <td style={{ padding:'10px 12px', textAlign:'right', color: row.prior_term_balance > 0 ? '#f59e0b' : 'var(--text-dim)' }}>₦{fmt(row.prior_term_balance)}</td>
                       <td style={{ padding:'10px 12px', textAlign:'right', whiteSpace:'nowrap' }}>
                         <button
-                          onClick={() => { setArrearsForm({ student_id: row.student_id, name: row.name, amount: String(row.prior_arrears || 0), note: '' }); setArrearsModalOpen(true); }}
+                          onClick={() => {
+                            setSelectedArrearsStudent({
+                              id: row.student_id,
+                              name: row.name,
+                              class_name: row.class_name,
+                              class_arm: row.class_arm,
+                              admission_no: row.admission_no,
+                              reg_no: row.reg_no,
+                              parent_name: row.parent_name,
+                              parent_phone: row.parent_phone,
+                              parent_phone_2: row.parent_phone_2,
+                              prior_arrears: row.prior_arrears,
+                            });
+                            setArrearsForm({ student_id: row.student_id, name: row.name, amount: String(row.prior_arrears || 0), note: '' });
+                            setArrearsModalOpen(true);
+                          }}
                           className="small-btn"
                           style={{ fontSize:'11px', padding:'4px 9px', marginRight:'6px' }}
                         >
@@ -3344,12 +3362,30 @@ export function FinancialHub() {
 
             {arrearsModalOpen && (
               <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.65)', backdropFilter:'blur(6px)', zIndex:1050, display:'flex', alignItems:'center', justifyContent:'center' }}>
-                <div style={{ background:'var(--bg-panel)', border:'1px solid var(--glass-border)', borderRadius:'14px', padding:'24px 28px', width:'420px', maxWidth:'92vw' }}>
+                <div style={{ background:'var(--bg-panel)', border:'1px solid var(--glass-border)', borderRadius:'14px', padding:'24px 28px', width:'460px', maxWidth:'92vw' }}>
                   <h3 style={{ margin:'0 0 12px', fontSize:'16px' }}>Set / Update Opening Old Debt</h3>
                   <div style={{ display:'flex', flexDirection:'column', gap:'12px' }}>
                     <div>
-                      <Lbl>Student ID</Lbl>
-                      <input type="text" className="modern-input" style={{ width:'100%' }} value={arrearsForm.student_id} onChange={(e) => setArrearsForm(f => ({ ...f, student_id: e.target.value }))} placeholder="e.g. STU001" />
+                      <Lbl>Student</Lbl>
+                      <StudentSearchPicker
+                        selectedStudent={selectedArrearsStudent}
+                        autoFocus={!selectedArrearsStudent}
+                        onSelect={(stu) => {
+                          setSelectedArrearsStudent(stu);
+                          if (!stu) {
+                            setArrearsForm(f => ({ ...f, student_id: '', name: '' }));
+                            return;
+                          }
+                          const matchedRow = arrearsRows.find(row => row.student_id === stu.id);
+                          const existingPrior = Math.max(0, Number(matchedRow?.prior_arrears ?? stu.prior_arrears ?? 0));
+                          setArrearsForm(f => ({
+                            ...f,
+                            student_id: stu.id,
+                            name: stu.name,
+                            amount: existingPrior > 0 ? String(existingPrior) : f.amount,
+                          }));
+                        }}
+                      />
                     </div>
                     <div>
                       <Lbl>Opening Old Debt Amount (₦)</Lbl>
