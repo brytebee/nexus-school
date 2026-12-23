@@ -158,13 +158,19 @@ async function generateReceiptPdf(data) {
         currentY += 22;
       });
 
-      // Total summary block
+      // Total summary block (net amount credited to school after transaction fees)
       currentY += 12;
-      doc.rect(320, currentY, 235, 45).fill('#0f172a');
-      doc.fillColor('#ffffff').fontSize(11).font('Helvetica-Bold')
-         .text('TOTAL PAID (NGN)', 335, currentY + 16)
-         .fontSize(13).text(Number(data.amountPaid || 0).toLocaleString('en-NG'), 415, currentY + 15, { width: 130, align: 'right' });
-      currentY += 45;
+      doc.rect(310, currentY, 245, 50).fill('#0f172a');
+      doc.fillColor('#ffffff').fontSize(9.5).font('Helvetica-Bold')
+         .text('AMOUNT CREDITED (NGN)', 322, currentY + 12, { width: 128 });
+      doc.fillColor('#94a3b8').fontSize(7.5).font('Helvetica')
+         .text('Net after transaction fees', 322, currentY + 26, { width: 128 });
+      doc.fillColor('#ffffff').fontSize(13.5).font('Helvetica-Bold')
+         .text(Number(data.amountPaid || 0).toLocaleString('en-NG'), 445, currentY + 16, { width: 98, align: 'right' });
+      currentY += 54;
+      doc.fillColor('#64748b').fontSize(7.5).font('Helvetica')
+         .text('Credited to school after applicable transaction fees.', 250, currentY, { width: 305, align: 'right' });
+      currentY += 10;
 
       // ── Phase 8: Fee Breakdown Section ──────────────────────────────────────
       const feeItems = data.feeItems || [];

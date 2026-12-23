@@ -48,6 +48,7 @@ const express = require('express');
 const { Bonjour } = require('bonjour-service');
 const bonjour = new Bonjour();
 const feeCalculator = require("./src/lib/fee-calculator");
+const { buildElectronStudentSearchClause } = require("./src/lib/studentSearch");
 const paystackService = require("./paystack-service.js");
 const { toDisplayTier } = require("./src/tierDisplay.js");
 const {
@@ -3126,7 +3127,7 @@ async function uploadReceiptToCloudinary(receiptData, ref, schoolId) {
     <td><strong>Student</strong></td><td>${studentName} (${studentClass})</td>
     <td><strong>Term</strong></td><td>${term} — ${academicSession}</td>
   </tr><tr>
-    <td><strong>Amount Paid</strong></td><td>₦${Number(amountPaid).toLocaleString('en-NG')}</td>
+    <td><strong>Amount Credited (Net)</strong></td><td>₦${Number(amountPaid).toLocaleString('en-NG')}</td>
     <td><strong>Method</strong></td><td>${paymentMethod}</td>
   </tr><tr>
     <td><strong>Date</strong></td><td>${paymentDate}</td>
@@ -3506,9 +3507,9 @@ async function sendBrandedReceiptHelper(db, ref, session, targetStudentId = null
   receiptMsg += `Thank you for your payment to *${schoolName}*.\n`;
   receiptMsg += `━━━━━━━━━━━━━━━━━━━━\n`;
   receiptMsg += `💳 *Transaction Details*:\n`;
-  receiptMsg += `   Reference:  ${ref}\n`;
-  receiptMsg += `   Total Paid: ₦${session.total_amount.toLocaleString('en-NG')}\n`;
-  receiptMsg += `   Channel:    Paystack Online\n`;
+  receiptMsg += `   Reference:       ${ref}\n`;
+  receiptMsg += `   Amount Credited: ₦${amountPaid.toLocaleString('en-NG')}\n`;
+  receiptMsg += `   Channel:         Paystack Online\n`;
   receiptMsg += `   Date:       ${new Date().toLocaleDateString('en-NG')}\n\n`;
   receiptMsg += `👤 *Student Allocations*:\n`;
   receiptRecords.forEach(rec => {
@@ -3530,6 +3531,7 @@ async function sendBrandedReceiptHelper(db, ref, session, targetStudentId = null
     }
   }
   receiptMsg += `━━━━━━━━━━━━━━━━━━━━\n`;
+  receiptMsg += `_Net amount credited to the school after applicable transaction fees._\n`;
   receiptMsg += `_Your official school records have been updated automatically._\n\n`;
   receiptMsg += `📎 *Download PDF Receipt:*\n${downloadUrl}\n\n`;
   receiptMsg += `_Powered by Nexus Pulse_ 🎓`;
@@ -3545,7 +3547,7 @@ async function sendBrandedReceiptHelper(db, ref, session, targetStudentId = null
   try {
     const ownerRow = db.prepare("SELECT value FROM app_settings WHERE key = 'school_phone'").get();
     if (ownerRow?.value) {
-      const ownerMsg = `💳 *Payment Alert*\nStudent: ${studentName} (${studentClass})\nAmount Paid: ₦${amountPaid.toLocaleString('en-NG')}\nRef: ${ref}\nTerm: ${term} (${academicSession})\n_Nexus School OS_`;
+      const ownerMsg = `💳 *Payment Alert*\nStudent: ${studentName} (${studentClass})\nAmount Credited: ₦${amountPaid.toLocaleString('en-NG')}\nRef: ${ref}\nTerm: ${term} (${academicSession})\n_Nexus School OS_`;
       db.prepare("INSERT INTO pending_pulse_messages (phone, message, type) VALUES (?, ?, 'general')").run(ownerRow.value, ownerMsg);
     }
   } catch (_) {}
@@ -3681,7 +3683,7 @@ async function sendManualReceiptHelper(db, { student_id, academic_session, term,
     `✅ *Payment Recorded — ${schoolName}*\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
     `👤 *${sRow.name}* (${sRow.class_name || "—"})\n` +
-    `💰 Amount: ₦${amount.toLocaleString("en-NG")}\n` +
+    `💰 Amount Credited: ₦${amount.toLocaleString("en-NG")}\n` +
     `📋 Method: ${methodLabel}\n` +
     `🔖 Reference: ${ref}\n` +
     `📅 Date: ${dateStr}\n` +
@@ -5446,11 +5448,12 @@ ipcMain.handle("get-all-teachers", (event, { limit = 15, offset = 0, search = ""
 ipcMain.handle("get-all-students", (event, { limit = 15, offset = 0, search = "", class_name = "", class_arm = "", subject = "", teacher_id = "", no_arm = false, minimal = false, include_overflow = false, include_inactive = false, enrollment_status_filter = null } = {}) => {
   try {
     const db = database.getDb();
-    const query = search ? `%${search}%` : "%";
+    const searchStr = String(search || '').trim();
+    const { clause: searchClause, params: searchParams } = buildElectronStudentSearchClause(searchStr, 's');
 
-    // Base WHERE clause (always present)
-    let conditions = "(s.name LIKE ? OR s.id LIKE ? OR s.admission_no LIKE ? OR s.reg_no LIKE ? OR s.parent_name LIKE ? OR s.parent_phone LIKE ? OR s.parent_phone_2 LIKE ?)";
-    const params = [query, query, query, query, query, query, query];
+    // Base WHERE clause
+    let conditions = searchClause || '1=1';
+    const params = [...searchParams];
     // F3: overflow removed — include all active enrollment statuses (active, null, or empty).
     // include_overflow param retained for API compatibility but no longer changes query.
     if (!include_inactive) {
@@ -5494,51 +5497,44 @@ ipcMain.handle("get-all-students", (event, { limit = 15, offset = 0, search = ""
       conditions += " AND (s.class_arm = '' OR s.class_arm IS NULL)";
     }
 
-    const totalSql   = `SELECT COUNT(*) as total FROM students s WHERE ${conditions}`;
-    
-    const tier = licenseStatus?.tier || 'Silver';
-    let selectSql = '';
+    const totalSql = `SELECT COUNT(*) as total FROM students s WHERE ${conditions}`;
 
-    if (true) {
-      const activeTerm = db.prepare("SELECT academic_session, term FROM school_term_config WHERE id = 1").get();
-      const session = (activeTerm?.academic_session || '2026/2027').replace(/'/g, "''");
-      const term = (activeTerm?.term || 'First Term').replace(/'/g, "''");
+    const activeTerm = db.prepare("SELECT academic_session, term FROM school_term_config WHERE id = 1").get();
+    const session = activeTerm?.academic_session || '2026/2027';
+    const term = activeTerm?.term || 'First Term';
+    const exactLower = searchStr.toLowerCase();
+    const orderPrefix = exactLower
+      ? `CASE WHEN LOWER(s.id) = ? OR LOWER(COALESCE(s.admission_no, '')) = ? OR LOWER(COALESCE(s.reg_no, '')) = ? THEN 0 ELSE 1 END, `
+      : '';
+    const orderParams = exactLower ? [exactLower, exactLower, exactLower] : [];
 
-      selectSql = `
-        SELECT s.id, s.name, s.class_name, COALESCE(s.class_arm, '') as class_arm, 
-               s.reg_no, s.gender, s.dob, s.photo, s.parent_email, s.parent_phone, s.parent_phone_2, s.parent_name, s.enrollment_status,
-               CASE 
-                 WHEN f.id IS NOT NULL AND (COALESCE(f.total_billed, 0) - COALESCE(f.total_paid, 0)) <= 0 THEN 'cleared'
-                 WHEN f.id IS NOT NULL AND (COALESCE(f.total_billed, 0) - COALESCE(f.total_paid, 0)) > 0 THEN 'owing'
-                 WHEN s.fee_status = 'cleared' THEN 'cleared'
-                 ELSE 'owing'
-               END AS fee_status
-        FROM students s
-        LEFT JOIN student_fees f 
-          ON s.id = f.student_id 
-         AND f.academic_session = '${session}' 
-         AND f.term = '${term}'
-        WHERE ${conditions} 
-        ORDER BY s.class_name ASC, s.name ASC 
-        LIMIT ? OFFSET ?
-      `;
-    } else {
-      selectSql = `
-        SELECT s.id, s.name, s.class_name, COALESCE(s.class_arm, '') as class_arm, 
-               s.reg_no, s.gender, s.dob, s.photo, s.parent_email, s.parent_phone, s.parent_phone_2, s.parent_name, s.enrollment_status,
-               CASE 
-                 WHEN s.fee_status = 'cleared' THEN 'cleared'
-                 ELSE 'owing'
-               END AS fee_status
-        FROM students s
-        WHERE ${conditions} 
-        ORDER BY s.class_name ASC, s.name ASC 
-        LIMIT ? OFFSET ?
-      `;
-    }
+    const selectSql = `
+      SELECT s.id, s.name, s.class_name, COALESCE(s.class_arm, '') as class_arm,
+             COALESCE(s.admission_no, '') as admission_no,
+             COALESCE(s.reg_no, '') as reg_no, s.gender, s.dob, s.photo,
+             s.parent_email, s.parent_phone, s.parent_phone_2, s.parent_name,
+             s.enrollment_status, COALESCE(s.is_active, 1) as is_active,
+             COALESCE(f.prior_arrears, 0) as prior_arrears,
+             COALESCE(f.total_billed, 0) as total_billed,
+             COALESCE(f.total_paid, 0) as total_paid,
+             CASE
+               WHEN f.id IS NOT NULL AND (COALESCE(f.total_billed, 0) - COALESCE(f.total_paid, 0)) <= 0 THEN 'cleared'
+               WHEN f.id IS NOT NULL AND (COALESCE(f.total_billed, 0) - COALESCE(f.total_paid, 0)) > 0 THEN 'owing'
+               WHEN s.fee_status = 'cleared' THEN 'cleared'
+               ELSE 'owing'
+             END AS fee_status
+      FROM students s
+      LEFT JOIN student_fees f
+        ON s.id = f.student_id
+       AND TRIM(f.academic_session) = TRIM(?)
+       AND LOWER(TRIM(f.term)) = LOWER(TRIM(?))
+      WHERE ${conditions}
+      ORDER BY ${orderPrefix}s.class_name ASC, s.name ASC
+      LIMIT ? OFFSET ?
+    `;
 
     const total    = db.prepare(totalSql).get(...params).total;
-    const students = db.prepare(selectSql).all(...params, limit, offset);
+    const students = db.prepare(selectSql).all(session, term, ...params, ...orderParams, limit, offset);
 
     // Attach subject enrollment if not minimal
     if (!minimal) {
@@ -6474,7 +6470,8 @@ function isStudentFeeGated(db, studentId, session, termOrNull) {
 ipcMain.handle("fees:get-roster", (event, { academic_session, term, limit = 15, offset = 0, search = "", filter = "all", class_name = "" }) => {
   try {
     const db = database.getDb();
-    const query = search ? `%${search}%` : "%";
+    const searchFilter = buildElectronStudentSearchClause(search, 's');
+    const searchClause = searchFilter.clause ? searchFilter.clause : '1=1';
 
     // Class filter: match class_name alone or class_name + class_arm combined
     const classNorm = class_name ? class_name.replace(/\s+/g, '').toUpperCase() : null;
@@ -6482,7 +6479,7 @@ ipcMain.handle("fees:get-roster", (event, { academic_session, term, limit = 15, 
       ? `AND (UPPER(replace(s.class_name, ' ', '')) = ? OR UPPER(replace(s.class_name || COALESCE(' ' || NULLIF(s.class_arm, ''), ''), ' ', '')) = ?)`
       : '';
 
-    const countParams = [academic_session, term, query, query, query, query, query, query, query, filter, filter];
+    const countParams = [academic_session, term, ...searchFilter.params, filter, filter];
     if (classNorm) countParams.push(classNorm, classNorm);
 
     const total = db.prepare(`
@@ -6492,13 +6489,13 @@ ipcMain.handle("fees:get-roster", (event, { academic_session, term, limit = 15, 
         ON  f.student_id       = s.id
         AND f.academic_session = ?
         AND f.term             = ?
-      WHERE (s.name LIKE ? OR s.id LIKE ? OR s.admission_no LIKE ? OR s.reg_no LIKE ? OR s.parent_name LIKE ? OR s.parent_phone LIKE ? OR s.parent_phone_2 LIKE ?)
+      WHERE ${searchClause}
         AND COALESCE(s.is_active, 1) = 1
         AND (? = 'all' OR COALESCE(f.status, 'unpaid') = ?)
         ${classClause}
     `).get(...countParams).total;
 
-    const rowParams = [academic_session, term, academic_session, term, query, query, query, query, query, query, query, filter, filter];
+    const rowParams = [academic_session, term, academic_session, term, ...searchFilter.params, filter, filter];
     if (classNorm) rowParams.push(classNorm, classNorm);
     rowParams.push(limit, offset);
 
@@ -6507,10 +6504,12 @@ ipcMain.handle("fees:get-roster", (event, { academic_session, term, limit = 15, 
         s.id              AS student_id,
         s.name,
         s.admission_no,
+        COALESCE(s.reg_no, '') AS reg_no,
         s.class_name,
         s.class_arm,
         s.parent_name,
         s.parent_phone,
+        COALESCE(s.parent_phone_2, '') AS parent_phone_2,
         COALESCE(s.is_staff_child, 0)                            AS is_staff_child,
         COALESCE(f.total_billed, 0)                              AS total_billed,
         COALESCE(f.term_billed, 0)                               AS term_billed,
@@ -6532,7 +6531,7 @@ ipcMain.handle("fees:get-roster", (event, { academic_session, term, limit = 15, 
         ON  f.student_id       = s.id
         AND f.academic_session = ?
         AND f.term             = ?
-      WHERE (s.name LIKE ? OR s.id LIKE ? OR s.admission_no LIKE ? OR s.reg_no LIKE ? OR s.parent_name LIKE ? OR s.parent_phone LIKE ? OR s.parent_phone_2 LIKE ?)
+      WHERE ${searchClause}
         AND COALESCE(s.is_active, 1) = 1
         AND (? = 'all' OR COALESCE(f.status, 'unpaid') = ?)
         ${classClause}
@@ -7341,16 +7340,19 @@ ipcMain.handle("fees:get-arrears", (_event, { academic_session, term, search = "
       sess = sess || cfg?.academic_session || "";
       trm = trm || cfg?.term || "";
     }
-    const query = search ? `%${search}%` : "%";
+    const searchFilter = buildElectronStudentSearchClause(search, 's');
+    const searchClauseSql = searchFilter.clause ? `AND ${searchFilter.clause}` : '';
     const rows = db.prepare(`
       SELECT
         s.id AS student_id,
         s.name,
         s.admission_no,
+        COALESCE(s.reg_no, '') AS reg_no,
         s.class_name,
         s.class_arm,
         s.parent_name,
         s.parent_phone,
+        COALESCE(s.parent_phone_2, '') AS parent_phone_2,
         COALESCE(s.is_staff_child, 0) AS is_staff_child,
         COALESCE(f.prior_arrears, 0) AS prior_arrears,
         COALESCE(f.term_billed, 0) AS term_billed,
@@ -7380,9 +7382,9 @@ ipcMain.handle("fees:get-arrears", (_event, { academic_session, term, search = "
               AND (pf.total_billed - pf.total_paid) > 0
           ), 0) > 0
         )
-        AND (s.name LIKE ? OR s.id LIKE ? OR s.admission_no LIKE ? OR s.parent_phone LIKE ?)
+        ${searchClauseSql}
       ORDER BY COALESCE(f.prior_arrears, 0) DESC, s.class_name ASC, s.name ASC
-    `).all(sess, trm, sess, trm, sess, trm, query, query, query, query);
+    `).all(sess, trm, sess, trm, sess, trm, ...searchFilter.params);
 
     let total_brought_forward = 0;
     let total_recovered = 0;
@@ -7431,7 +7433,10 @@ ipcMain.handle("fees:upsert-prior-arrears", (_event, payload = {}) => {
   try {
     const db = database.getDb();
     let { student_id, academic_session, term, prior_arrears, amount, note = "" } = payload;
+    student_id = String(student_id || "").trim();
     if (!student_id) return { ok: false, error: "student_id is required." };
+    const studentRow = db.prepare("SELECT id, name FROM students WHERE id = ?").get(student_id);
+    if (!studentRow) return { ok: false, error: `Student "${student_id}" not found.` };
     if (!academic_session || !term) {
       const cfg = db.prepare("SELECT academic_session, term FROM school_term_config LIMIT 1").get();
       academic_session = academic_session || cfg?.academic_session || "";

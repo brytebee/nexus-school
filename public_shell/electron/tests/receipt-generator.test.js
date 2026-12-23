@@ -128,12 +128,13 @@ describe('Receipt PDF Generator', () => {
     expect(text).toContain('Dear Parent');
   });
 
-  it('uses standard NGN currency formatting and contains no broken symbols (¦)', async () => {
+  it('uses standard NGN currency formatting and net school credit wording without broken symbols (¦)', async () => {
     const buf = await generateReceiptPdf(BASE_DATA);
     const text = extractPdfText(buf);
     expect(text).toContain('Allocated (NGN)');
     expect(text).toContain('Remaining Balance (NGN)');
-    expect(text).toContain('TOTAL PAID (NGN)');
+    expect(text).toContain('AMOUNT CREDITED (NGN)');
+    expect(text).toContain('Credited to school after applicable transaction fees.');
     expect(text).not.toContain('¦');
   });
 

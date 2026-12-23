@@ -758,7 +758,7 @@ async function pullPendingSyncEvents() {
           const totalAmount = Number(amount || 0);
 
           const existing = db.prepare(
-            "SELECT id, status FROM fee_payment_sessions WHERE paystack_ref = ?"
+            "SELECT id, status, total_amount FROM fee_payment_sessions WHERE paystack_ref = ?"
           ).get(paystack_ref);
 
           if (!existing) {
@@ -776,6 +776,15 @@ async function pullPendingSyncEvents() {
               settled_at || new Date().toISOString()
             );
             console.log(`[Sync Worker] Auto-provisioned pending fee session for cloud payment: ${paystack_ref}`);
+          } else if (
+            existing.status === "pending" &&
+            totalAmount > 0 &&
+            Math.abs(Number(existing.total_amount || 0) - totalAmount) > 0.01
+          ) {
+            db.prepare(
+              "UPDATE fee_payment_sessions SET total_amount = ? WHERE id = ? AND status = 'pending'"
+            ).run(totalAmount, existing.id);
+            console.log(`[Sync Worker] Aligned pending session ${paystack_ref} total_amount to cloud net credit: ₦${totalAmount}`);
           }
         }
 
