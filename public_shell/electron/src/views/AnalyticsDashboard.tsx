@@ -835,6 +835,15 @@ export function AnalyticsDashboard({ onOpenHelp, initialSubTab = 'overview' }: A
                             <span>CBT: <strong style={{ color: '#a78bfa' }}>{t.cbt.exams_taken > 0 ? `${t.cbt.avg_pct}% (${t.cbt.exams_taken})` : 'None'}</strong></span>
                             <span>Fees: <strong style={{ color: '#fbbf24' }}>{formatNaira(t.financials.total_paid_at_close)} / {formatNaira(t.financials.total_billed)}</strong> ({t.financials.fee_status_at_close})</span>
                           </div>
+                          {Array.isArray(t.ils_summary) && t.ils_summary.length > 0 && (
+                            <div style={{ marginTop: '8px', display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                              {t.ils_summary.map((item: any) => (
+                                <span key={item.subject} style={{ fontSize: '10px', fontWeight: 700, padding: '2px 8px', borderRadius: '6px', background: 'rgba(16,185,129,0.12)', border: '1px solid rgba(16,185,129,0.28)', color: '#34d399' }}>
+                                  {item.subject}: {item.avg_score}% ({item.pacs_passed ?? item.pacs_count}/{item.pacs_count} PACs)
+                                </span>
+                              ))}
+                            </div>
+                          )}
                           {(t.remarks?.teacher_remark || t.remarks?.principal_remark) && (
                             <div style={{ marginTop: '6px', fontSize: '11px', color: 'rgba(226,232,240,0.8)' }}>
                               {t.remarks.teacher_remark && <span><em>Form Master:</em> “{t.remarks.teacher_remark}” </span>}

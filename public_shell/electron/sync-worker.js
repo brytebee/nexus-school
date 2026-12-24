@@ -1774,6 +1774,35 @@ async function pushStaffRosterToWebsite(options = {}) {
       } catch (_) {}
     }
 
+    let termCalendarsPayload = [];
+    try {
+      termCalendarsPayload = db.prepare(`
+        SELECT academic_session, term, term_order, term_start_date, term_end_date,
+               resumption_date, next_resumption_date, school_days_open, is_closed, is_legacy_backfill
+        FROM term_calendars
+      `).all();
+    } catch (_) {}
+    if (
+      activeTermConfig?.academic_session &&
+      activeTermConfig?.term &&
+      !termCalendarsPayload.some(
+        (c) => c.academic_session === activeTermConfig.academic_session && c.term === activeTermConfig.term
+      )
+    ) {
+      termCalendarsPayload.push({
+        academic_session: activeTermConfig.academic_session,
+        term: activeTermConfig.term,
+        term_order: 0,
+        term_start_date: activeTermConfig.term_start_date || '',
+        term_end_date: activeTermConfig.term_end_date || '',
+        resumption_date: activeTermConfig.resumption_date || '',
+        next_resumption_date: activeTermConfig.next_resumption_date || activeTermConfig.resumption_date || '',
+        school_days_open: Number(activeTermConfig.school_days_open || 0),
+        is_closed: 0,
+        is_legacy_backfill: 0,
+      });
+    }
+
     const res = await fetch(`${websiteUrl}/api/sync/staff`, {
       method: "POST",
       headers: {
@@ -1789,6 +1818,7 @@ async function pushStaffRosterToWebsite(options = {}) {
         ...(rosterWatermark ? { rosterWatermark } : {}),
         academicSession: activeTermConfig.academic_session,
         termName: activeTermConfig.term,
+        termCalendars: termCalendarsPayload,
         fullTeacherRoster: true,
         emptyTeacherRoster: teachers.length === 0,
         deletedTeacherIds,
