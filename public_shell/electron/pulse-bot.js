@@ -902,21 +902,15 @@ function queryAttendance(db, studentId, academicSession, term) {
     } catch (_) {}
   }
 
-  let tier = process.env.DEV_MOCK_TIER || "Gold";
-  try {
-    const s = db.prepare("SELECT value FROM app_settings WHERE key='license_payload'").get();
-    if (s) tier = JSON.parse(s.value).tier;
-  } catch(e) {}
-
   let subjectAggRows = [];
-  if (tier === "Diamond") {
-     const subBase = "FROM subject_attendance_agg WHERE student_id=? AND LOWER(TRIM(COALESCE(academic_session, ''))) = LOWER(TRIM(?))";
-     subjectAggRows = db.prepare(
-       `SELECT subject_name, total_classes, classes_attended, term ${subBase}${termClause} ORDER BY subject_name`
-     ).all(...args);
-  }
+  try {
+    const subBase = "FROM subject_attendance_agg WHERE student_id=? AND LOWER(TRIM(COALESCE(academic_session, ''))) = LOWER(TRIM(?))";
+    subjectAggRows = db.prepare(
+      `SELECT subject_name, total_classes, classes_attended, term ${subBase}${termClause} ORDER BY subject_name`
+    ).all(...args);
+  } catch (_) {}
 
-  return { present, total, absentRows, subjectAggRows, tier };
+  return { present, total, absentRows, subjectAggRows };
 }
 
 // ─── Fee Gate Config (mirrors main.js isStudentFeeGated) ──────────────────────
@@ -987,34 +981,27 @@ async function sendResults(msg, session, termOverride = null) {
     : `${activeTerm}, ${termConfig.academic_session}`;
 
   let tier = 'Gold';
-  try {
-    const s = db.prepare("SELECT value FROM app_settings WHERE key='license_payload'").get();
-    if (s) tier = JSON.parse(s.value).tier || 'Gold';
-  } catch(e) {}
-
   // Phase 1: Evaluate Fee Gate & published records BEFORE consuming free quota or PIN.
   const preNotices = [];
   const deliverables = [];
 
   for (const student of students) {
-    if (tier !== 'Silver') {
-      try {
-        const termForGate = scope === 'year' ? null : activeTerm;
-        const gate = _isPulseFeeGated(db, student.id, termConfig.academic_session, termForGate);
-        if (gate.gated) {
-          const fmt = (n) => Number(n||0).toLocaleString('en-NG', {minimumFractionDigits:0});
-          preNotices.push(
-            `👤 *${student.name}* — ${student.class_name}\n` +
-            `🔒 *Results Withheld — Outstanding Fee Balance*\n` +
-            `   Balance: *₦${fmt(gate.balance)}*\n` +
-            `Please contact the school bursar to clear fees and unlock your results.\n\n` +
-            `Reply *0* for Main Menu.`
-          );
-          continue;
-        }
-      } catch(feeErr) {
-        console.warn('[Pulse] Fee gate check failed (non-fatal):', feeErr.message);
+    try {
+      const termForGate = scope === 'year' ? null : activeTerm;
+      const gate = _isPulseFeeGated(db, student.id, termConfig.academic_session, termForGate);
+      if (gate.gated) {
+        const fmt = (n) => Number(n||0).toLocaleString('en-NG', {minimumFractionDigits:0});
+        preNotices.push(
+          `👤 *${student.name}* — ${student.class_name}\n` +
+          `🔒 *Results Withheld — Outstanding Fee Balance*\n` +
+          `   Balance: *₦${fmt(gate.balance)}*\n` +
+          `Please contact the school bursar to clear fees and unlock your results.\n\n` +
+          `Reply *0* for Main Menu.`
+        );
+        continue;
       }
+    } catch(feeErr) {
+      console.warn('[Pulse] Fee gate check failed (non-fatal):', feeErr.message);
     }
 
     const records = queryResults(db, student.id, termConfig.academic_session, scope === "year" ? null : activeTerm);
@@ -1142,7 +1129,7 @@ async function sendAttendance(msg, session, termOverride = null) {
   let text = `📅 *Attendance Record*\n_Period: ${periodLabel}_\n${DIV}\n\n`;
 
   for (const student of students) {
-    const { present, total, absentRows, subjectAggRows, tier } = queryAttendance(
+    const { present, total, absentRows, subjectAggRows } = queryAttendance(
       db, student.id, termConfig.academic_session,
       scope === "year" ? null : activeTerm
     );
@@ -1184,7 +1171,7 @@ async function sendAttendance(msg, session, termOverride = null) {
       text += `✅ _No absences recorded!_\n`;
     }
 
-    if (tier === "Diamond" && subjectAggRows && subjectAggRows.length > 0) {
+    if (subjectAggRows && subjectAggRows.length > 0) {
       text += `\n🔬 *Subject-Level Engagement:*\n`;
       let currentTerm = "";
       for (const row of subjectAggRows) {
@@ -1195,10 +1182,6 @@ async function sendAttendance(msg, session, termOverride = null) {
          const subPct = row.total_classes > 0 ? (row.classes_attended / row.total_classes) * 100 : 0;
          text += `  • ${row.subject_name}: *${subPct.toFixed(0)}%*\n`;
       }
-    } else if (tier !== "Diamond") {
-      // Upsell info requested in plan (though maybe not strictly explicit queries only)
-      // We will only append it if they are not diamond and have no subject rows
-      text += `\n_Note: Granular subject-level tracking is available on the Diamond tier. Contact the school office for deeper insights._\n`;
     }
 
     text += `\n`;
@@ -2401,33 +2384,31 @@ async function handleMessage(msg) {
       } catch(_) {}
     }
 
-    // Diamond: AI analysis
+    // AI analysis (available when Gemini API key is configured)
     let aiFields = {};
-    if (tier === 'Diamond') {
-      try {
-        const { analyzeReceiptAI, fuzzyNameMatch } = require('./receipt-analysis');
-        const keyRow = db.prepare(`SELECT value FROM app_settings WHERE key='gemini_api_key'`).get();
-        const gemKey = keyRow?.value || null;
-        if (gemKey) {
-          const ai = await analyzeReceiptAI(fileDataB64, fileType, gemKey);
-          if (ai.ok) {
-            aiFields = {
-              extracted_amount:     ai.amount,
-              extracted_reference:  ai.reference,
-              extracted_date:       ai.date,
-              extracted_payer_name: ai.payerName,
-              extracted_bank:       ai.bank,
-              extracted_confidence: ai.confidence,
-              ai_raw_response:      ai.rawResponse,
-            };
-            // Name match against first student found
-            const firstStu = db.prepare(`SELECT parent_name FROM students WHERE id=?`).get(session.students[0]?.id);
-            if (firstStu?.parent_name && ai.payerName)
-              aiFields.name_match_score = fuzzyNameMatch(firstStu.parent_name, ai.payerName);
-          }
+    try {
+      const { analyzeReceiptAI, fuzzyNameMatch } = require('./receipt-analysis');
+      const keyRow = db.prepare(`SELECT value FROM app_settings WHERE key='gemini_api_key'`).get();
+      const gemKey = keyRow?.value || null;
+      if (gemKey) {
+        const ai = await analyzeReceiptAI(fileDataB64, fileType, gemKey);
+        if (ai.ok) {
+          aiFields = {
+            extracted_amount:     ai.amount,
+            extracted_reference:  ai.reference,
+            extracted_date:       ai.date,
+            extracted_payer_name: ai.payerName,
+            extracted_bank:       ai.bank,
+            extracted_confidence: ai.confidence,
+            ai_raw_response:      ai.rawResponse,
+          };
+          // Name match against first student found
+          const firstStu = db.prepare(`SELECT parent_name FROM students WHERE id=?`).get(session.students[0]?.id);
+          if (firstStu?.parent_name && ai.payerName)
+            aiFields.name_match_score = fuzzyNameMatch(firstStu.parent_name, ai.payerName);
         }
-      } catch(e) { console.warn('[Pulse] AI receipt analysis failed:', e.message); }
-    }
+      }
+    } catch(e) { console.warn('[Pulse] AI receipt analysis failed:', e.message); }
 
     // Insert receipt for each student linked to this parent
     const ins = db.prepare(`
@@ -2463,9 +2444,9 @@ async function handleMessage(msg) {
       }
     } catch(_) {}
 
-    // Reply based on tier
+    // Reply with extracted AI fields when available
     const fmt = (n) => `₦${Number(n||0).toLocaleString('en-NG')}`;
-    if (tier === 'Diamond' && aiFields.extracted_amount != null) {
+    if (aiFields.extracted_amount != null) {
       const confPct = Math.round((aiFields.extracted_confidence || 0) * 100);
       let reply = `✅ *Receipt Received*\n${DIV}\n\n`;
       if (aiFields.extracted_amount)     reply += `💰 Amount:    *${fmt(aiFields.extracted_amount)}*\n`;

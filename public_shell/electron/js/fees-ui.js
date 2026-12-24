@@ -912,24 +912,21 @@
   window.feesInit = async function () {
     _resolve();
 
-    // Determine tier correctly from global license state
-    const tier     = window.currentLicenseTier || "Silver";
-    _isDiamond     = (tier === "Diamond");
+    // Determine full suite availability (tier gating retired)
+    _isDiamond     = true;
 
     // Configure subtitle
     if ($["fees-subtitle"]) {
-      $["fees-subtitle"].textContent = _isDiamond
-        ? "Full financial ledger — record payments, view transaction history, and enforce Fee Shield."
-        : "Lightweight fee entry — track balances synced to Nexus Pulse for automated WhatsApp reminders.";
+      $["fees-subtitle"].textContent = "Full financial ledger — record payments, view transaction history, and enforce Fee Shield.";
     }
 
-    // Toggle Fee Pulse visibility
+    // Always display Fee Pulse trigger
     if ($["btn-trigger-fee-pulse"]) {
-      $["btn-trigger-fee-pulse"].style.display = (tier === "Gold" || tier === "Diamond") ? "block" : "none";
+      $["btn-trigger-fee-pulse"].style.display = "block";
     }
 
-    // Show/hide Diamond columns
-    if ($["fees-th-actions"]) $["fees-th-actions"].style.display = _isDiamond ? "" : "none";
+    // Always show ledger/payment action columns
+    if ($["fees-th-actions"]) $["fees-th-actions"].style.display = "";
 
     _populateSessions();
     await _populateClassesAndStudents();

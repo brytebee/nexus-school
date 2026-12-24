@@ -94,7 +94,7 @@ export function NotesMarketplace() {
             </div>
           </div>
 
-          {/* Tier Footer */}
+          {/* Availability Footer */}
           <div 
             style={{
               background: 'rgba(99, 102, 241, 0.08)',
@@ -109,11 +109,11 @@ export function NotesMarketplace() {
               gap: '16px'
             }}
           >
-            <div style={{ fontSize: '32px' }}>💎</div>
+            <div style={{ fontSize: '32px' }}>📚</div>
             <div>
-              <div style={{ fontWeight: 700, color: '#818cf8', marginBottom: '4px' }}>Diamond Tier Feature</div>
+              <div style={{ fontWeight: 700, color: '#818cf8', marginBottom: '4px' }}>Included for All Schools</div>
               <div style={{ fontSize: '12px', color: 'var(--text-dim)' }}>
-                Requires the Always-On Portal for parent access. Contact your Nexus partner to upgrade.
+                Available to all connected Nexus School OS portals upon release.
               </div>
             </div>
           </div>

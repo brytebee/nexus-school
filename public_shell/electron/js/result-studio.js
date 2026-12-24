@@ -34,42 +34,14 @@ const PAID_TEMPLATES = ['prestige', 'azure', 'royal', 'monarch', 'sovereign', 's
             students.map(s => `<option value="${s.id}">${s.name} (${s.class_name})</option>`).join("");
         }
 
-        // ── Silver tier scope lock ────────────────────────────────────
+        // All Result Studio scopes unlocked across all schools (tier gating retired)
         try {
           const identity = await window.electronAPI.getIdentity();
-          window._rsTier = identity?.tier || 'Silver';
-        } catch(e) { window._rsTier = 'Silver'; }
-
-        if (window._rsTier === 'Silver') {
-          const scopeEl = document.getElementById('rs-scope');
-          if (scopeEl) {
-            [...scopeEl.options].forEach(opt => { if (opt.value !== 'all') opt.disabled = true; });
-            scopeEl.value = 'all';
-            rsOnScopeChange();
-          }
-          // Inject compact upgrade badge into the view header
-          const hdrRight = document.querySelector('#view-result-studio .view-header > div:last-child');
-          if (hdrRight && !document.getElementById('rs-silver-notice')) {
-            const badge = document.createElement('div');
-            badge.id = 'rs-silver-notice';
-            badge.style.cssText = 'background:rgba(255,200,0,0.08);border:1px solid rgba(255,200,0,0.22);border-radius:8px;padding:7px 14px;font-size:11px;color:rgba(255,200,0,0.85);display:flex;align-items:center;gap:8px;flex-shrink:0;';
-            badge.innerHTML = '<span>⭐</span><span><strong>Silver Plan</strong> — Scope locked to <em>Entire School</em>. Upgrade to Gold for granular reports.</span>';
-            hdrRight.prepend(badge);
-          }
-        }
+          window._rsTier = identity?.tier || 'Unified Suite';
+        } catch(e) { window._rsTier = 'Unified Suite'; }
       }
 
       async function rsOnScopeChange() {
-        // Re-enforce Silver lock on every scope change attempt
-        if (window._rsTier === 'Silver') {
-          const scopeEl = document.getElementById('rs-scope');
-          if (scopeEl) scopeEl.value = 'all';
-          ['class','teacher','subject','student'].forEach(s => {
-            const el = document.getElementById('rs-scope-' + s);
-            if (el) el.style.display = 'none';
-          });
-          return;
-        }
         const scope = document.getElementById("rs-scope").value;
         ["class","teacher","subject","student"].forEach(s => {
           const el = document.getElementById("rs-scope-" + s);
@@ -169,9 +141,9 @@ const PAID_TEMPLATES = ['prestige', 'azure', 'royal', 'monarch', 'sovereign', 's
           }
           document.getElementById("rs-preview-label").textContent = `${_rsResults.length} student(s) · ${session}, ${term}`;
           status.textContent = "";
-          // Show dispatch card for Gold/Diamond tiers when there are results
+          // Show dispatch card whenever there are results (tier gating retired)
           const dispatchCard = document.getElementById('rs-dispatch-card');
-          if (dispatchCard && _rsResults.length > 0 && window._rsTier && window._rsTier !== 'Silver') {
+          if (dispatchCard && _rsResults.length > 0) {
             dispatchCard.style.display = 'block';
           }
           // Scroll preview into view

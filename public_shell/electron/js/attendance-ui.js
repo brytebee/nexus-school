@@ -20,94 +20,8 @@
     window.initAttendanceView = async function () {
         await _loadSettings();
         _renderSettingsPanel();
-        _applyTruancyTabGating();
         _renderTruancyRadar();
     };
-
-    // ── Apply tier gate to the Truancy Radar tab itself ───────────────────────
-    function _applyTruancyTabGating() {
-        const isDiamond = window.currentLicenseTier === 'Diamond';
-        const btn = document.getElementById('att-tab-btn-truancy');
-        if (!btn) return;
-
-        if (!isDiamond) {
-            // Clone strips JS addEventListener listeners but NOT inline onclick attributes.
-            // Explicitly remove onclick so the panel-show handler can't fire alongside the promo.
-            const fresh = btn.cloneNode(true);
-            fresh.removeAttribute('onclick');
-            btn.parentNode.replaceChild(fresh, btn);
-
-            // Add the Diamond tier badge if not present
-            if (!fresh.querySelector('.radar-tier-badge')) {
-                const badge = document.createElement('span');
-                badge.className = 'radar-tier-badge';
-                badge.textContent = '💎';
-                badge.style.cssText = 'font-size:11px; margin-left:6px; opacity:0.8;';
-                fresh.appendChild(badge);
-            }
-
-            // Bind click to SweetAlert promo
-            fresh.addEventListener('click', () => {
-                Swal.fire({
-                    title: '<span style="color:#00E5FF; font-size:24px; font-weight:700;">💎 Diamond Exclusive</span>',
-                    html: `
-                        <div style="text-align: left; padding: 10px 5px; font-family: 'Inter', sans-serif;">
-                            <p style="color: #fff; font-size: 14px; margin-bottom: 15px; line-height: 1.5;">
-                                The <strong>Truancy Radar & Guardian Shield</strong> is exclusive to our <strong>Diamond Tier</strong> partner schools.
-                            </p>
-                            <div style="display: flex; flex-direction: column; gap: 12px; margin-top: 15px;">
-                                <div style="display: flex; gap: 10px; align-items: flex-start;">
-                                    <span style="font-size: 18px;">🚨</span>
-                                    <div>
-                                        <strong style="color: #fff; font-size: 13px;">Subject-Level Tracking</strong>
-                                        <div style="color: #aaa; font-size: 11px; margin-top: 2px;">Track attendance period-by-period rather than once a day.</div>
-                                    </div>
-                                </div>
-                                <div style="display: flex; gap: 10px; align-items: flex-start;">
-                                    <span style="font-size: 18px;">🛡️</span>
-                                    <div>
-                                        <strong style="color: #fff; font-size: 13px;">Guardian Shield Escalation</strong>
-                                        <div style="color: #aaa; font-size: 11px; margin-top: 2px;">Set up automatic alert triggers for Form Teachers, Principals, and Parents.</div>
-                                    </div>
-                                </div>
-                                <div style="display: flex; gap: 10px; align-items: flex-start;">
-                                    <span style="font-size: 18px;">💬</span>
-                                    <div>
-                                        <strong style="color: #fff; font-size: 13px;">Parent WhatsApp Integration</strong>
-                                        <div style="color: #aaa; font-size: 11px; margin-top: 2px;">Instantly notify parents on their mobile phones when a class is skipped.</div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    `,
-                    confirmButtonText: 'Secure Your Upgrade',
-                    confirmButtonColor: '#00E5FF',
-                    showCancelButton: true,
-                    cancelButtonText: 'Maybe Later',
-                    cancelButtonColor: '#ef4444',
-                    background: '#0b0f19',
-                    color: '#fff',
-                    customClass: {
-                        popup: 'premium-swal-popup',
-                        confirmButton: 'premium-swal-confirm',
-                        cancelButton: 'premium-swal-cancel'
-                    }
-                }).then((result) => {
-                    if (result.isConfirmed) {
-                        Swal.fire({
-                            title: 'Upgrade Initiated',
-                            text: 'Please contact the Sovereign operations team or visit your portal at nexusos.com.ng to request an upgrade to Diamond.',
-                            icon: 'success',
-                            confirmButtonText: 'Got it',
-                            confirmButtonColor: '#00E5FF',
-                            background: '#0b0f19',
-                            color: '#fff'
-                        });
-                    }
-                });
-            });
-        }
-    }
 
 
     // ── Settings Load ─────────────────────────────────────────────────────────
@@ -121,9 +35,7 @@
 
     // ── Settings Panel Render ─────────────────────────────────────────────────
     function _renderSettingsPanel() {
-        const isDiamond = window.currentLicenseTier === 'Diamond';
-
-        // Toggle hydration
+        // Toggle hydration (all features unlocked — no tier gating)
         const dailyToggle   = document.getElementById('att-toggle-daily');
         const subjectToggle = document.getElementById('att-toggle-subject');
         
@@ -132,32 +44,14 @@
         }
         
         if (subjectToggle) {
-            if (isDiamond) {
-                subjectToggle.checked = _settings.enable_subject_attendance === true || _settings.enable_subject_attendance === 'true';
-                subjectToggle.disabled = false;
-            } else {
-                subjectToggle.checked = false;
-                subjectToggle.disabled = true;
-            }
+            subjectToggle.checked = _settings.enable_subject_attendance === true || _settings.enable_subject_attendance === 'true';
+            subjectToggle.disabled = false;
         }
 
         // Escalation ladder render
         const truancyWrapper = document.getElementById('truancy-config-wrapper');
         if (truancyWrapper) {
-            if (isDiamond) {
-                _renderEscalationLadder();
-            } else {
-                truancyWrapper.innerHTML = `
-                    <div style="text-align: center; padding: 20px 10px;">
-                        <span style="font-size: 24px; margin-bottom: 10px; display: block;">💎</span>
-                        <h4 style="color: var(--text); font-size: 14px; margin-bottom: 8px;">Diamond Tier Required</h4>
-                        <p style="color: var(--text-dim); font-size: 11px; line-height: 1.4; margin-bottom: 12px;">
-                            Guardian Shield allows you to configure automated escalation ladders when students skip specific subjects.
-                        </p>
-                        <span style="font-size:10px; font-weight:700; color:#00e5ff; padding:4px 8px; background:rgba(0,229,255,0.1); border-radius:4px;">Upgrade to Unlock</span>
-                    </div>
-                `;
-            }
+            _renderEscalationLadder();
         }
     }
 

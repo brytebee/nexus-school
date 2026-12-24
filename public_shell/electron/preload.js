@@ -367,11 +367,15 @@ const nexusAPI = {
         getCount:       ()     => ipcRenderer.invoke('students:get-count'),
         // Phase 7: Soft-deactivation (Manager+) — pass { studentId, is_active: bool }
         deactivate:     (data) => ipcRenderer.invoke('student:deactivate',     data),
+        // Phase 1: Soft-exit lifecycle archive (Manager+)
+        archive:        (data) => ipcRenderer.invoke('student:archive',        data),
     },
     // ── Phase 7: Teacher Directory Management ────────────────────────────
     teachers: {
         // Soft-deactivation (Manager+) — pass { teacherId, is_active: bool }
         deactivate: (data) => ipcRenderer.invoke('teacher:deactivate', data),
+        // Phase 1: Soft-exit lifecycle archive (Manager+)
+        archive:    (data) => ipcRenderer.invoke('teacher:archive',    data),
     },
     // ── Generic bridge (Guardian Shield, etc.) ───────────────────────
     invoke: (channel, data)  => ipcRenderer.invoke(channel, data),
@@ -465,6 +469,14 @@ const nexusAPI = {
     // ── Grade Audit Trail ─────────────────────────────────────────────
     grades: {
         getAuditLogs: (opts) => ipcRenderer.invoke('grades:get-audit-logs', opts),
+    },
+
+    // ── Phase 1: Historical Archive & Purge Eligibility ───────────────
+    archive: {
+        discoverLegacy:      ()     => ipcRenderer.invoke('archive:discover-legacy'),
+        backfillTerm:        (data) => ipcRenderer.invoke('archive:backfill-term', data),
+        getPurgeEligibility: (data) => ipcRenderer.invoke('archive:get-purge-eligibility', data),
+        listTermCalendars:   ()     => ipcRenderer.invoke('archive:list-term-calendars'),
     },
 };
 

@@ -115,7 +115,7 @@ export function AnalyticsDashboard({ onOpenHelp }: AnalyticsDashboardProps) {
             </div>
           </div>
 
-          {/* Tier Footer */}
+          {/* Feature Suite Footer */}
           <div 
             style={{
               background: 'rgba(99, 102, 241, 0.08)',
@@ -130,11 +130,11 @@ export function AnalyticsDashboard({ onOpenHelp }: AnalyticsDashboardProps) {
               gap: '16px'
             }}
           >
-            <div style={{ fontSize: '32px' }}>💎</div>
+            <div style={{ fontSize: '32px' }}>📈</div>
             <div>
-              <div style={{ fontWeight: 700, color: '#818cf8', marginBottom: '4px' }}>Diamond Tier Feature</div>
+              <div style={{ fontWeight: 700, color: '#818cf8', marginBottom: '4px' }}>Included for All Schools</div>
               <div style={{ fontSize: '12px', color: 'var(--text-dim)' }}>
-                Part of the Elite Intelligence suite. Contact your Nexus partner to upgrade your school.
+                Historical archives and longitudinal intelligence are being enabled for all Nexus School OS schools.
               </div>
             </div>
           </div>

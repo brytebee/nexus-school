@@ -10,25 +10,15 @@ var _cloudListenerRegistered  = false;
 
 // ─── Entry Point (called by showView('pulse')) ─────────────────────────────────
 async function initPulseView() {
-    console.log("[Pulse UI] Initialising Nexus Pulse view — tier:", window.currentLicenseTier);
+    console.log("[Pulse UI] Initialising Nexus Pulse view (Unified Suite — no tier gating)");
 
-    // ── Tier Gate ────────────────────────────────────────────────────────────
-    const tier = window.currentLicenseTier || "Silver";
-    const isGold = tier === "Gold" || tier === "Diamond";
-    const tierGate = document.getElementById("pulse-tier-gate");
     const botUI    = document.getElementById("pulse-bot-ui");
     const btnStart = document.getElementById("btn-start-pulse");
     const btnStop  = document.getElementById("btn-stop-pulse");
 
-    if (tierGate) tierGate.style.display = isGold ? "none" : "block";
-    if (botUI)    botUI.style.display    = isGold ? ""     : "none";
-    if (btnStart) btnStart.style.display = isGold ? ""     : "none";
+    if (botUI)    botUI.style.display    = "";
+    if (btnStart) btnStart.style.display = "";
     if (btnStop)  btnStop.style.display  = "none"; // always hidden until bot starts
-
-    if (!isGold) {
-        console.log("[Pulse UI] Gold tier required — bot controls hidden.");
-        return; // no further wiring needed
-    }
 
     _wireBotButtons();
     _wireCloudBridge();
@@ -257,24 +247,8 @@ async function _hydrateCloudStatus() {
     const bridge = document.getElementById("pulse-cloud-bridge");
     if (!bridge) return;
 
-    // Always make the section visible — the tier check decides what it shows.
+    // Always show Cloud Bridge panel (tier gating retired)
     bridge.style.display = "block";
-
-    if (window.currentLicenseTier !== "Diamond") {
-        bridge.innerHTML = `
-            <div class="empty-state" style="padding: 30px; text-align: center; border: 1px dashed var(--border);">
-                <span style="font-size: 32px; margin-bottom: 15px; display: block;">💎</span>
-                <h3 style="color: var(--text);">Diamond Tier Required</h3>
-                <p style="color: var(--text-dim); margin: 10px 0 20px; font-size: 13px; max-width: 300px; margin-left: auto; margin-right: auto;">
-                    The Always-On Cloud Bridge allows Nexus to answer parent queries 24/7 via Vercel even when your laptop is turned off.
-                </p>
-                <div style="font-size: 11px; background: rgba(0,229,255,0.1); color: var(--accent); display: inline-block; padding: 4px 10px; border-radius: 12px;">
-                    Upgrade to Diamond to unlock
-                </div>
-            </div>
-        `;
-        return;
-    }
 
     try {
         const cs       = await window.electronAPI.pulse.getCloudStatus();

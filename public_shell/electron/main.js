@@ -29,6 +29,10 @@ const gradingConfigResolver = require("@nexus/engine").gradingConfigResolver || 
   try { return require("../../private_engine/src/gradingConfigResolver"); }
   catch (_) { return require("@nexus/engine/src/gradingConfigResolver"); }
 })();
+const archiveEngine = require("@nexus/engine").archiveEngine || (() => {
+  try { return require("../../private_engine/src/archiveEngine"); }
+  catch (_) { return require("@nexus/engine/src/archiveEngine"); }
+})();
 const scholar = require("@nexus/engine").scholar || require("@nexus/engine/src/scholar");
 const attendanceLib = require("./src/lib/attendance");
 const { startServer, setSchoolConfig, setSchoolLicense, setActivationStatus, revokeDevice, logActivity,
@@ -181,7 +185,7 @@ let identityPacket = {
 let identityFilePath = "";
 let qrPayload = null;
 let licenseStatus = { locked: false, message: "" };
-pulseExporter.getLicenseTier = () => licenseStatus?.tier || "Silver";
+pulseExporter.getLicenseTier = () => "Unified Suite";
 
 // ── Ed25519 Canonical Public Key & Offline Token Verification ──────────────
 const NEXUS_PUBLIC_KEY_HEX = '3a963a04b3da96bd402eb5d8a4ffd200e8c695f9fa4633c789649fa188db0daa';
@@ -1711,18 +1715,7 @@ ipcMain.handle('auth:forgot-password', async (event, { adminId }) => {
     const admin = db.prepare('SELECT * FROM admin_users WHERE id = ?').get(adminId);
     if (!admin) return { ok: false, error: 'Admin not found' };
 
-    const tier = licenseStatus?.tier || 'Silver';
-    const isOfflineTier = (tier === 'Standalone' || tier === 'Silver');
-
-    if (isOfflineTier) {
-        if (!admin.recovery_question) {
-            return { ok: false, error: 'No recovery question configured for this admin.' };
-        }
-        db.prepare("INSERT INTO audit_logs (admin_id, action, target, details) VALUES (?, 'OTP_REQUESTED', 'SYSTEM', 'Recovery requested via SQA (Offline Tier)')").run(adminId);
-        return { ok: true, method: 'sqa', question: admin.recovery_question };
-    }
-
-    // Generate 6-digit OTP
+    // Generate 6-digit OTP (falls back to SQA automatically below when no phone is configured)
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
     pendingOTPs[adminId] = { otp, expiresAt: Date.now() + 10 * 60000 }; // 10 min expiry
 
@@ -4741,11 +4734,9 @@ ipcMain.handle("dashboard:getSnapshot", async () => {
     
     let devices = 0;
     try {
-      if (licenseStatus?.tier === 'Standalone') {
-        devices = db.prepare("SELECT COUNT(*) as c FROM connected_devices").get().c;
-      } else {
-        devices = db.prepare("SELECT COUNT(DISTINCT device_id) as c FROM sync_logs").get().c;
-      }
+      const pairedDevices = db.prepare("SELECT COUNT(*) as c FROM connected_devices").get().c;
+      const syncedDevices = db.prepare("SELECT COUNT(DISTINCT device_id) as c FROM sync_logs").get().c;
+      devices = Math.max(pairedDevices, syncedDevices);
     } catch (_) {}
 
     let grade_events = 0;
@@ -4854,6 +4845,21 @@ function ensureTeacherColumns() {
       db.prepare("ALTER TABLE teachers ADD COLUMN updated_at TEXT").run();
       console.log('[SyncHub] Added updated_at column to teachers table');
     }
+    if (!cols.some(c => c.name === 'created_at')) {
+      db.prepare("ALTER TABLE teachers ADD COLUMN created_at TEXT").run();
+    }
+    if (!cols.some(c => c.name === 'employment_status')) {
+      db.prepare("ALTER TABLE teachers ADD COLUMN employment_status TEXT DEFAULT 'active'").run();
+    }
+    if (!cols.some(c => c.name === 'hired_at')) {
+      db.prepare("ALTER TABLE teachers ADD COLUMN hired_at TEXT DEFAULT NULL").run();
+    }
+    if (!cols.some(c => c.name === 'exited_at')) {
+      db.prepare("ALTER TABLE teachers ADD COLUMN exited_at TEXT DEFAULT NULL").run();
+    }
+    if (!cols.some(c => c.name === 'exit_reason')) {
+      db.prepare("ALTER TABLE teachers ADD COLUMN exit_reason TEXT DEFAULT NULL").run();
+    }
   } catch (err) {
     console.error('[SyncHub] ensureTeacherColumns error:', err.message);
   }
@@ -4938,11 +4944,9 @@ ipcMain.handle("get-db-stats", () => {
     const classes = db.prepare("SELECT COUNT(*) as c FROM class_arms").get().c;
     let devices = 0;
     try {
-      if (licenseStatus?.tier === 'Standalone') {
-        devices = db.prepare("SELECT COUNT(*) as c FROM connected_devices").get().c;
-      } else {
-        devices = db.prepare("SELECT COUNT(DISTINCT device_id) as c FROM sync_logs").get().c;
-      }
+      const pairedDevices = db.prepare("SELECT COUNT(*) as c FROM connected_devices").get().c;
+      const syncedDevices = db.prepare("SELECT COUNT(DISTINCT device_id) as c FROM sync_logs").get().c;
+      devices = Math.max(pairedDevices, syncedDevices);
     } catch (_) {}
     let grade_events = 0;
     try {
@@ -5035,26 +5039,39 @@ ipcMain.handle(
       const db = database.getDb();
       const nowIso = new Date().toISOString();
       db.prepare(
-        `INSERT INTO teachers (id, name, phone, email, signature, updated_at)
-         VALUES (@id, @name, @phone, @email, @signature, @updated_at)
+        `INSERT INTO teachers (id, name, phone, email, signature, created_at, hired_at, employment_status, updated_at)
+         VALUES (@id, @name, @phone, @email, @signature, @created_at, @hired_at, 'active', @updated_at)
          ON CONFLICT(id) DO UPDATE SET
            name=excluded.name, phone=excluded.phone,
            email=excluded.email, signature=excluded.signature,
            updated_at=excluded.updated_at`,
-      ).run({ id, name, phone: phone || "", email: email || "", signature: signature || null, updated_at: nowIso });
+      ).run({ id, name, phone: phone || "", email: email || "", signature: signature || null, created_at: nowIso, hired_at: nowIso, updated_at: nowIso });
 
       if (allocations && allocations.length > 0) {
         const insertAlloc = db.prepare(
           "INSERT OR IGNORE INTO teacher_allocations (teacher_id, class_name, subject) VALUES (?, ?, ?)",
         );
+        const normalizedAllocs = [];
         const insertAll = db.transaction(() => {
           for (const alloc of allocations) {
             const { class_name, subjects = [] } = alloc;
             if (!class_name) continue;
+            const normSubjs = [];
             for (const subject of subjects) {
-              if (subject.trim())
-                insertAlloc.run(id, class_name, normalizeSubjectName(subject, class_name));
+              if (subject.trim()) {
+                const ns = normalizeSubjectName(subject, class_name);
+                insertAlloc.run(id, class_name, ns);
+                normSubjs.push(ns);
+              }
             }
+            normalizedAllocs.push({ class_name, subjects: normSubjs });
+          }
+          const termRow = db.prepare("SELECT academic_session, term FROM school_term_config WHERE id = 1").get();
+          if (termRow?.academic_session && termRow?.term) {
+            archiveEngine.syncTeacherAssignmentsHistory(
+              db, id, name, normalizedAllocs, null,
+              termRow.academic_session, termRow.term, 'initial', nowIso
+            );
           }
         });
         insertAll();
@@ -5106,6 +5123,10 @@ ipcMain.handle("update-teacher-full", (event, { id, name, phone, email, signatur
       db.prepare(
         "UPDATE teachers SET name=@name, phone=@phone, email=@email, signature=@signature, updated_at=@updated_at WHERE id=@id",
       ).run({ id, name: name || "", phone: phone || "", email: email || "", signature: signature || null, updated_at: nowIso });
+
+      // Normalize desired allocations & keep live teacher_allocations in sync
+      // while preserving full append-only reassignment history in teacher_term_assignments
+      const normalizedAllocs = [];
       db.prepare("DELETE FROM teacher_allocations WHERE teacher_id = ?").run(id);
       if (allocations && allocations.length > 0) {
         const ins = db.prepare(
@@ -5114,12 +5135,18 @@ ipcMain.handle("update-teacher-full", (event, { id, name, phone, email, signatur
         for (const alloc of allocations) {
           const { class_name, subjects = [] } = alloc;
           if (!class_name) continue;
+          const normSubjs = [];
           for (const subj of subjects) {
-            if (subj.trim()) ins.run(id, class_name, normalizeSubjectName(subj, class_name));
+            if (subj.trim()) {
+              const ns = normalizeSubjectName(subj, class_name);
+              ins.run(id, class_name, ns);
+              normSubjs.push(ns);
+            }
           }
+          normalizedAllocs.push({ class_name, subjects: normSubjs });
         }
       }
-      // Sync Form Teacher role
+      // Sync live Form Teacher role
       db.prepare("DELETE FROM form_teachers WHERE teacher_id = ?").run(id);
       if (host_class) {
         db.prepare(`
@@ -5127,6 +5154,14 @@ ipcMain.handle("update-teacher-full", (event, { id, name, phone, email, signatur
           VALUES (?, ?)
           ON CONFLICT(class_name) DO UPDATE SET teacher_id = excluded.teacher_id
         `).run(host_class, id);
+      }
+      // Append-only effective-dated reassignment ledger (captures A -> B -> A mid-term)
+      const termRow = db.prepare("SELECT academic_session, term FROM school_term_config WHERE id = 1").get();
+      if (termRow?.academic_session && termRow?.term) {
+        archiveEngine.syncTeacherAssignmentsHistory(
+          db, id, name || "", normalizedAllocs, host_class || null,
+          termRow.academic_session, termRow.term, 'reassigned', nowIso
+        );
       }
     })();
     console.log(`[Form] Teacher ${id} fully updated (Host: ${host_class || 'None'}).`);
@@ -5167,11 +5202,21 @@ ipcMain.handle("add-student-form", (event, { id, name, class_name, class_arm, su
 
     // F3: Seat cap removed — all students enrol as 'active' unconditionally.
     const status = 'active';
+    const admitNowIso = new Date().toISOString();
+    const admitTermCfg = db.prepare("SELECT academic_session, term FROM school_term_config WHERE id = 1").get() || {};
 
     db.transaction(() => {
       db.prepare(`
-        INSERT INTO students (id, name, class_name, class_arm, reg_no, admission_no, gender, dob, photo, parent_email, parent_phone, parent_phone_2, parent_name, fee_status, enrollment_status)
-        VALUES (@id, @name, @class_name, @class_arm, @reg_no, @admission_no, @gender, @dob, @photo, @parent_email, @parent_phone, @parent_phone_2, @parent_name, @fee_status, @enrollment_status)
+        INSERT INTO students (
+          id, name, class_name, class_arm, reg_no, admission_no, gender, dob, photo,
+          parent_email, parent_phone, parent_phone_2, parent_name, fee_status, enrollment_status,
+          admitted_session, admitted_term, admitted_at
+        )
+        VALUES (
+          @id, @name, @class_name, @class_arm, @reg_no, @admission_no, @gender, @dob, @photo,
+          @parent_email, @parent_phone, @parent_phone_2, @parent_name, @fee_status, @enrollment_status,
+          @admitted_session, @admitted_term, @admitted_at
+        )
         ON CONFLICT(id) DO UPDATE SET
           name=excluded.name, class_name=excluded.class_name, class_arm=excluded.class_arm,
           reg_no=excluded.reg_no, admission_no=excluded.admission_no, gender=excluded.gender, dob=excluded.dob,
@@ -5180,13 +5225,19 @@ ipcMain.handle("add-student-form", (event, { id, name, class_name, class_arm, su
           parent_phone_2=excluded.parent_phone_2,
           parent_name=excluded.parent_name,
           fee_status=excluded.fee_status,
-          enrollment_status=COALESCE(students.enrollment_status, excluded.enrollment_status)
+          enrollment_status=COALESCE(students.enrollment_status, excluded.enrollment_status),
+          admitted_session=COALESCE(students.admitted_session, excluded.admitted_session),
+          admitted_term=COALESCE(students.admitted_term, excluded.admitted_term),
+          admitted_at=COALESCE(students.admitted_at, excluded.admitted_at)
       `).run({ id, name, class_name, class_arm: class_arm || '',
         reg_no: reg_no || '', admission_no: admission_no || '', gender: gender || '', dob: dob || '',
         photo: photo || null, parent_email: parent_email || '',
         parent_phone: parent_phone || '', parent_phone_2: parent_phone_2 || null,
         parent_name: parent_name || null,
-        fee_status: fee_status || 'owing', enrollment_status: status
+        fee_status: fee_status || 'owing', enrollment_status: status,
+        admitted_session: admitTermCfg.academic_session || null,
+        admitted_term: admitTermCfg.term || null,
+        admitted_at: admitNowIso
       });
       db.prepare("DELETE FROM student_subjects WHERE student_id = ?").run(id);
       if (subjects && subjects.length > 0) {
@@ -5690,21 +5741,77 @@ ipcMain.handle("delete-teacher", (event, { id }) => {
     }
     const target = db.prepare("SELECT name FROM teachers WHERE id = ?").get(id);
     if (!target) return { ok: false, error: 'Teacher not found.' };
-    // Purge allocations, attributed records, and audit logs before removing
-    // the teacher row itself to avoid orphaned foreign key references.
+
+    // Phase 1 Lifecycle Guard: School Super Admin may only purge teachers with
+    // known tenure < 150 days AND zero closed-term history / attributed grades.
+    const eligibility = archiveEngine.canSchoolSuperAdminPurgeTeacher(db, id);
+    if (!eligibility.eligible) {
+      return {
+        ok: false,
+        error: 'PURGE_RESTRICTED_ARCHIVE_REQUIRED',
+        message: 'This teacher cannot be permanently deleted by a school admin (tenure >= 150 days, unknown legacy hire date, or closed-term history exists). Archive/exit the teacher instead, or contact Nexus Developer support for an audited purge.',
+        eligibility,
+      };
+    }
+
+    // Purge live allocations & open-term draft stints before removing the teacher row.
     db.transaction(() => {
       db.prepare("DELETE FROM teacher_allocations WHERE teacher_id = ?").run(id);
       try { db.prepare("DELETE FROM form_teachers WHERE teacher_id = ?").run(id); } catch (_) {}
-      // Null-out teacher attribution in grade records rather than deleting
-      // student data — grades remain intact but lose teacher attribution.
+      try { db.prepare("DELETE FROM teacher_term_assignments WHERE teacher_id = ?").run(id); } catch (_) {}
+      // Null-out teacher attribution in open-term grade records rather than deleting student data
       db.prepare("UPDATE student_records SET teacher_id = NULL WHERE teacher_id = ?").run(id);
       db.prepare("UPDATE sync_logs       SET teacher_id = 'DELETED' WHERE teacher_id = ?").run(id);
       db.prepare("DELETE FROM teachers WHERE id = ?").run(id);
     })();
-    if (currentAdminSession) db.prepare("INSERT INTO audit_logs (admin_id, action, target, details) VALUES (?, 'DELETE_TEACHER', 'teachers', ?)").run(currentAdminSession.id, `Deleted teacher: ${target.name} (${id})`);
+    if (currentAdminSession) db.prepare("INSERT INTO audit_logs (admin_id, action, target, details) VALUES (?, 'DELETE_TEACHER', 'teachers', ?)").run(currentAdminSession.id, `Deleted teacher (<150d clean): ${target.name} (${id})`);
     console.log(`[Dir] Teacher ${id} (${target.name}) permanently deleted by ${currentAdminSession.username}.`);
     triggerImmediateRosterSync({ deletedTeacherIds: [id], force: true });
     return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+// ── Phase 1: Soft-Exit / Archive Teacher (Manager+) ──────────────────────────
+ipcMain.handle("teacher:archive", (event, { teacherId, employment_status = 'exited', exit_reason = '' }) => {
+  try {
+    ensureTeacherColumns();
+    const db = database.getDb();
+    if (!currentAdminSession || currentAdminSession.role_level < 5) {
+      return { ok: false, error: 'Manager access required to archive a teacher.' };
+    }
+    const allowed = new Set(['on_leave', 'suspended', 'exited', 'retired']);
+    const nextStatus = allowed.has(employment_status) ? employment_status : 'exited';
+    const target = db.prepare("SELECT name FROM teachers WHERE id = ?").get(teacherId);
+    if (!target) return { ok: false, error: 'Teacher not found.' };
+
+    const nowIso = new Date().toISOString();
+    db.transaction(() => {
+      db.prepare(`
+        UPDATE teachers
+        SET is_active = 0, employment_status = ?, exited_at = ?, exit_reason = ?, updated_at = ?
+        WHERE id = ?
+      `).run(nextStatus, nowIso, String(exit_reason || '').trim() || null, nowIso, teacherId);
+
+      // Close open assignment stints while preserving every historical row
+      db.prepare(`
+        UPDATE teacher_term_assignments
+        SET ended_at = ?, is_current = 0, change_reason = 'teacher_exited', employment_status_at_close = ?
+        WHERE teacher_id = ? AND is_current = 1
+      `).run(nowIso, nextStatus, teacherId);
+
+      // Detach from active mutable dropdown tables only
+      db.prepare("DELETE FROM teacher_allocations WHERE teacher_id = ?").run(teacherId);
+      try { db.prepare("DELETE FROM form_teachers WHERE teacher_id = ?").run(teacherId); } catch (_) {}
+    })();
+
+    if (currentAdminSession) {
+      db.prepare("INSERT INTO audit_logs (admin_id, action, target, details) VALUES (?, 'ARCHIVE_TEACHER', 'teachers', ?)")
+        .run(currentAdminSession.id, `Archived (${nextStatus}): ${target.name} (${teacherId}) ${exit_reason ? '— ' + exit_reason : ''}`);
+    }
+    triggerImmediateRosterSync({ force: true });
+    return { ok: true, employment_status: nextStatus, exited_at: nowIso };
   } catch (err) {
     return { ok: false, error: err.message };
   }
@@ -6184,6 +6291,18 @@ ipcMain.handle("delete-student", (event, { id, forceDelete }) => {
     const target = db.prepare("SELECT name, fee_status FROM students WHERE id = ?").get(id);
     if (!target) return { ok: false, error: 'Student not found.' };
 
+    // Phase 1 Lifecycle Guard: School Super Admin may only purge students with
+    // known tenure < 150 days AND zero terminal results / closed-term history / settled online payments.
+    const eligibility = archiveEngine.canSchoolSuperAdminPurgeStudent(db, id);
+    if (!eligibility.eligible) {
+      return {
+        ok: false,
+        error: 'PURGE_RESTRICTED_ARCHIVE_REQUIRED',
+        message: 'This student cannot be permanently deleted by a school admin (tenure >= 150 days, unknown legacy admission date, terminal results/history, or settled online payments exist). Use Exit/Archive instead, or contact Nexus Developer support for an audited purge.',
+        eligibility,
+      };
+    }
+
     // ── Outstanding Fee Guard ────────────────────────────────────────────────
     // If the student has any unpaid/partial fees, warn the admin before wiping.
     // The caller may set forceDelete=true (after admin confirms) to bypass.
@@ -6220,7 +6339,7 @@ ipcMain.handle("delete-student", (event, { id, forceDelete }) => {
       // Soft-delete guard tables (may not exist on all DB versions — wrapped)
       try { db.prepare("DELETE FROM ils_records        WHERE student_id = ?").run(id); } catch (_) {}
       try { db.prepare("DELETE FROM fee_adjustments    WHERE student_id = ?").run(id); } catch (_) {}
-      try { db.prepare("DELETE FROM cbt_results        WHERE student_id = ?").run(id); } catch (_) {}
+      try { db.prepare("DELETE FROM cbt_tokens         WHERE student_id = ?").run(id); } catch (_) {}
       try { db.prepare("DELETE FROM subject_attendance WHERE student_id = ?").run(id); } catch (_) {}
       try { db.prepare("DELETE FROM subject_attendance_agg WHERE student_id = ?").run(id); } catch (_) {}
       db.prepare("DELETE FROM students             WHERE id          = ?").run(id);
@@ -6268,23 +6387,152 @@ ipcMain.handle("student:deactivate", (event, { studentId, is_active }) => {
   }
 });
 
+// ── Phase 1: Soft-Exit / Archive Student (Manager+) ──────────────────────────
+ipcMain.handle("student:archive", (event, { studentId, enrollment_status = 'withdrawn', exit_reason = '' }) => {
+  try {
+    const db = database.getDb();
+    if (!currentAdminSession || currentAdminSession.role_level < 5) {
+      return { ok: false, error: 'Manager access required to archive a student.' };
+    }
+    const allowed = new Set(['graduated', 'transferred', 'withdrawn', 'expelled', 'suspended']);
+    const nextStatus = allowed.has(enrollment_status) ? enrollment_status : 'withdrawn';
+    const target = db.prepare("SELECT name FROM students WHERE id = ?").get(studentId);
+    if (!target) return { ok: false, error: 'Student not found.' };
+
+    const termCfg = db.prepare("SELECT academic_session, term FROM school_term_config WHERE id = 1").get() || {};
+    const nowIso = new Date().toISOString();
+    const gradSession = nextStatus === 'graduated' ? (termCfg.academic_session || null) : null;
+
+    db.prepare(`
+      UPDATE students
+      SET is_active = 0,
+          enrollment_status = ?,
+          exited_session = ?,
+          exited_term = ?,
+          exited_at = ?,
+          exit_reason = ?,
+          graduated_session = COALESCE(?, graduated_session)
+      WHERE id = ?
+    `).run(
+      nextStatus,
+      termCfg.academic_session || null,
+      termCfg.term || null,
+      nowIso,
+      String(exit_reason || '').trim() || null,
+      gradSession,
+      studentId
+    );
+
+    if (currentAdminSession) {
+      db.prepare("INSERT INTO audit_logs (admin_id, action, target, details) VALUES (?, 'ARCHIVE_STUDENT', 'students', ?)")
+        .run(currentAdminSession.id, `Archived (${nextStatus}): ${target.name} (${studentId}) ${exit_reason ? '— ' + exit_reason : ''}`);
+    }
+    triggerImmediateRosterSync({ force: true });
+    return { ok: true, enrollment_status: nextStatus, exited_at: nowIso };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+// ── Phase 1: Historical Archive Discovery, Backfill & Purge Eligibility ──────
+ipcMain.handle("archive:discover-legacy", () => {
+  try {
+    const db = database.getDb();
+    ensureTermCalendarSchema(db);
+    return { ok: true, terms: archiveEngine.discoverLegacyUnarchivedTerms(db) };
+  } catch (err) {
+    return { ok: false, error: err.message, terms: [] };
+  }
+});
+
+ipcMain.handle("archive:backfill-term", (event, { academic_session, term, term_start_date, term_end_date, next_resumption_date, school_days_open }) => {
+  try {
+    if (!currentAdminSession || currentAdminSession.role_level < 9) {
+      return { ok: false, error: 'Superadmin access required to lock legacy term snapshots.' };
+    }
+    if (!academic_session || !term) {
+      return { ok: false, error: 'academic_session and term are required.' };
+    }
+    const db = database.getDb();
+    ensureTermCalendarSchema(db);
+    const res = archiveEngine.backfillLegacyTermSnapshot(db, academic_session, term, {
+      term_start_date,
+      term_end_date,
+      next_resumption_date,
+      school_days_open,
+      closedBy: currentAdminSession.username || 'SUPERADMIN',
+    });
+    db.prepare("INSERT INTO audit_logs (admin_id, action, target, details) VALUES (?, 'BACKFILL_TERM_ARCHIVE', 'term_calendars', ?)")
+      .run(currentAdminSession.id, `Backfilled ${term} ${academic_session} (hash=${res.snapshotHash || 'existing'})`);
+    return res;
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle("archive:get-purge-eligibility", (event, { entityType, entityId }) => {
+  try {
+    const db = database.getDb();
+    if (entityType === 'student') {
+      return { ok: true, ...archiveEngine.canSchoolSuperAdminPurgeStudent(db, entityId) };
+    }
+    if (entityType === 'teacher') {
+      return { ok: true, ...archiveEngine.canSchoolSuperAdminPurgeTeacher(db, entityId) };
+    }
+    return { ok: false, error: 'Invalid entityType. Expected student or teacher.' };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle("archive:list-term-calendars", () => {
+  try {
+    const db = database.getDb();
+    ensureTermCalendarSchema(db);
+    const rows = db.prepare(`
+      SELECT * FROM term_calendars
+      ORDER BY academic_session DESC, term_order DESC, term DESC
+    `).all();
+    return { ok: true, calendars: rows };
+  } catch (err) {
+    return { ok: false, error: err.message, calendars: [] };
+  }
+});
+
 // ── V2: Term Configuration & Historical Calendars ─────────────────────────────
 function ensureTermCalendarSchema(db) {
   if (!db) return;
   try {
     db.exec(`
       CREATE TABLE IF NOT EXISTS term_calendars (
-        academic_session TEXT NOT NULL,
-        term             TEXT NOT NULL,
-        term_start_date  TEXT DEFAULT '',
-        term_end_date    TEXT DEFAULT '',
-        resumption_date  TEXT DEFAULT '',
-        is_closed        INTEGER DEFAULT 0,
-        created_at       TEXT DEFAULT (datetime('now')),
-        updated_at       TEXT DEFAULT (datetime('now')),
+        academic_session     TEXT NOT NULL,
+        term                 TEXT NOT NULL,
+        term_order           INTEGER DEFAULT 0,
+        term_start_date      TEXT DEFAULT '',
+        term_end_date        TEXT DEFAULT '',
+        resumption_date      TEXT DEFAULT '',
+        next_resumption_date TEXT DEFAULT '',
+        school_days_open     INTEGER DEFAULT 0,
+        is_closed            INTEGER DEFAULT 0,
+        closed_at            TEXT DEFAULT NULL,
+        closed_by            TEXT DEFAULT NULL,
+        snapshot_hash        TEXT DEFAULT NULL,
+        snapshot_version     INTEGER DEFAULT 1,
+        is_legacy_backfill   INTEGER DEFAULT 0,
+        created_at           TEXT DEFAULT (datetime('now')),
+        updated_at           TEXT DEFAULT (datetime('now')),
         PRIMARY KEY (academic_session, term)
       );
     `);
+    const safeAlter = (sql) => { try { db.exec(sql); } catch (_) {} };
+    safeAlter("ALTER TABLE term_calendars ADD COLUMN term_order INTEGER DEFAULT 0");
+    safeAlter("ALTER TABLE term_calendars ADD COLUMN next_resumption_date TEXT DEFAULT ''");
+    safeAlter("ALTER TABLE term_calendars ADD COLUMN school_days_open INTEGER DEFAULT 0");
+    safeAlter("ALTER TABLE term_calendars ADD COLUMN closed_at TEXT DEFAULT NULL");
+    safeAlter("ALTER TABLE term_calendars ADD COLUMN closed_by TEXT DEFAULT NULL");
+    safeAlter("ALTER TABLE term_calendars ADD COLUMN snapshot_hash TEXT DEFAULT NULL");
+    safeAlter("ALTER TABLE term_calendars ADD COLUMN snapshot_version INTEGER DEFAULT 1");
+    safeAlter("ALTER TABLE term_calendars ADD COLUMN is_legacy_backfill INTEGER DEFAULT 0");
   } catch (err) {
     console.error('[term_calendars] ensureTermCalendarSchema error:', err.message);
   }
@@ -8671,7 +8919,7 @@ ipcMain.handle("query-results", (event, { scope, session, term, class_name, subj
       // V2.2: Resolve official stamp
       let schoolStamp = identityPacket.stamp || null;
       if (identityPacket.stampStyle && identityPacket.stampStyle !== "none" && !schoolStamp) {
-        const stampColor = identityPacket.stampCustomColor || (identityPacket.tier === "Silver" ? "#0D47A1" : identityPacket.themePrimary);
+        const stampColor = identityPacket.stampCustomColor || identityPacket.themePrimary || "#1A237E";
         schoolStamp = generateStampSVG(identityPacket.stampStyle, identityPacket.name, null, identityPacket.signature, stampColor);
       }
 
@@ -9140,10 +9388,14 @@ ipcMain.handle("set-form-teacher", (event, { class_name, teacher_id }) => {
     const db = database.getDb();
     const nowIso = new Date().toISOString();
     const prevRow = db.prepare(`SELECT teacher_id FROM form_teachers WHERE class_name = ?`).get(class_name);
+    const termRow = db.prepare("SELECT academic_session, term FROM school_term_config WHERE id = 1").get();
     if (!teacher_id) {
       db.prepare(`DELETE FROM form_teachers WHERE class_name = ?`).run(class_name);
       if (prevRow?.teacher_id) {
         try { db.prepare(`UPDATE teachers SET updated_at = ? WHERE id = ?`).run(nowIso, prevRow.teacher_id); } catch (_) {}
+      }
+      if (termRow?.academic_session && termRow?.term) {
+        archiveEngine.recordFormMasterChange(db, class_name, prevRow?.teacher_id || null, null, termRow.academic_session, termRow.term, nowIso);
       }
       triggerImmediateRosterSync();
       return { ok: true };
@@ -9157,6 +9409,9 @@ ipcMain.handle("set-form-teacher", (event, { class_name, teacher_id }) => {
       try { db.prepare(`UPDATE teachers SET updated_at = ? WHERE id = ?`).run(nowIso, prevRow.teacher_id); } catch (_) {}
     }
     try { db.prepare(`UPDATE teachers SET updated_at = ? WHERE id = ?`).run(nowIso, teacher_id); } catch (_) {}
+    if (termRow?.academic_session && termRow?.term) {
+      archiveEngine.recordFormMasterChange(db, class_name, prevRow?.teacher_id || null, teacher_id, termRow.academic_session, termRow.term, nowIso);
+    }
     triggerImmediateRosterSync();
     return { ok: true };
   } catch (err) {
@@ -11170,7 +11425,6 @@ function createWindow() {
       const db       = database.getDb();
       const keyRow   = db.prepare(`SELECT value FROM app_settings WHERE key = 'gemini_api_key'`).get();
       const gemKey   = keyRow?.value || null;
-      const tier     = licenseStatus?.tier || 'Gold';
 
       // PDF text — always extract if applicable (offline, free)
       let pdfRawText = null;
@@ -11179,10 +11433,10 @@ function createWindow() {
         pdfRawText = pr.ok ? pr.text : null;
       }
 
-      // AI extraction — Diamond only
+      // AI extraction — enabled whenever a Gemini API key is configured
       let aiFields = {};
       let extractedAmount = null;
-      if (tier === 'Diamond' && gemKey) {
+      if (gemKey) {
         const ai = await receiptAnalysis.analyzeReceiptAI(fileDataB64, fileType, gemKey);
         if (ai.ok) {
           aiFields = {
@@ -11279,8 +11533,8 @@ function createWindow() {
         db.prepare(`UPDATE payment_receipts SET status='approved', reviewed_by=?, reviewed_at=datetime('now') WHERE id=?`).run(reviewer, receiptId);
       })();
 
-      // Diamond: notify parent
-      if ((licenseStatus?.tier || 'Gold') === 'Diamond') {
+      // Notify parent when payment is verified
+      {
         const stu = db.prepare(`SELECT name, parent_phone FROM students WHERE id=?`).get(receipt.student_id);
         if (stu?.parent_phone) {
           const fmt = (n) => `₦${Number(n||0).toLocaleString('en-NG')}`;
@@ -11310,7 +11564,7 @@ function createWindow() {
       if (!receipt) return { ok: false, error: 'Receipt not found' };
       const reviewer = currentAdminSession?.username || 'Admin';
       db.prepare(`UPDATE payment_receipts SET status='rejected', reviewed_by=?, reviewed_at=datetime('now'), rejection_reason=? WHERE id=?`).run(reviewer, reason||'', receiptId);
-      if ((licenseStatus?.tier || 'Gold') === 'Diamond') {
+      {
         const stu = db.prepare(`SELECT name, parent_phone FROM students WHERE id=?`).get(receipt.student_id);
         if (stu?.parent_phone) {
           const msg = `⚠️ *Receipt Update — ${stu.name}*\n\nYour submitted receipt could not be verified.\nReason: ${reason || 'Please contact the school office.'}\n\nKindly resubmit a clearer photo or contact the bursar directly.\n_Powered by Nexus School OS_`;
@@ -12650,8 +12904,6 @@ function createWindow() {
       const day = now.getDay(); // 0=Sun, 5=Fri
       const dateStr = now.toISOString().split('T')[0];
 
-      if (licenseStatus?.tier !== 'Gold' && licenseStatus?.tier !== 'Diamond') return;
-
       const db = database.getDb();
 
       // 1. Principal's Morning Briefing (9:00 AM)
@@ -12909,36 +13161,38 @@ if (app) {
 
         ensureTermCalendarSchema(db);
         const currentDates = db.prepare("SELECT term_start_date, term_end_date, resumption_date FROM school_term_config WHERE id=1").get() || {};
-        // Persist outgoing term to term_calendars as CLOSED with its dates
-        db.prepare(`
-          INSERT INTO term_calendars (academic_session, term, term_start_date, term_end_date, resumption_date, is_closed, updated_at)
-          VALUES (?, ?, ?, ?, ?, 1, datetime('now'))
-          ON CONFLICT(academic_session, term) DO UPDATE SET
-            term_start_date = COALESCE(NULLIF(excluded.term_start_date, ''), term_calendars.term_start_date),
-            term_end_date   = COALESCE(NULLIF(excluded.term_end_date, ''), term_calendars.term_end_date),
-            resumption_date = COALESCE(NULLIF(excluded.resumption_date, ''), term_calendars.resumption_date),
-            is_closed       = 1,
-            updated_at      = datetime('now')
-        `).run(currentSession, currentTerm, currentDates.term_start_date || "", currentDates.term_end_date || "", currentDates.resumption_date || "");
+        const closeOutgoingTerm = (rolloverAction) => archiveEngine.closeAndArchiveTerm(db, currentSession, currentTerm, {
+          term_start_date: currentDates.term_start_date || "",
+          term_end_date: currentDates.term_end_date || "",
+          next_resumption_date: currentDates.resumption_date || "",
+          termOrder: Math.max(0, termIdx),
+          closedBy: currentAdminSession?.username || 'SYSTEM',
+          rolloverAction,
+        });
 
         if (!isLastTerm) {
           // ── MODE A: Advance to next term within same session ─────────────────
           const nextTerm = termStructure.terms[termIdx + 1];
-          db.prepare(`
-            UPDATE school_term_config
-            SET term=?, term_start_date=NULL, term_end_date=NULL, resumption_date=NULL
-            WHERE id=1
-          `).run(nextTerm);
-          db.prepare("INSERT OR REPLACE INTO system_settings (key,value) VALUES ('current_term',?)").run(nextTerm);
-          return { ok: true, mode: 'term_advance', newTerm: nextTerm, periodLabel: termStructure.period_label };
+          let archiveResult = null;
+          db.transaction(() => {
+            archiveResult = closeOutgoingTerm('term_advance');
+            db.prepare(`
+              UPDATE school_term_config
+              SET term=?, term_start_date=NULL, term_end_date=NULL, resumption_date=NULL
+              WHERE id=1
+            `).run(nextTerm);
+            db.prepare("INSERT OR REPLACE INTO system_settings (key,value) VALUES ('current_term',?)").run(nextTerm);
+          })();
+          return { ok: true, mode: 'term_advance', newTerm: nextTerm, periodLabel: termStructure.period_label, archive: archiveResult };
         }
 
-        // ── MODE B: End of session — promote students, advance year ──────────
+        // ── MODE B: End of session — validate BEFORE closing outgoing term ───
         if (!newSession || !newSession.trim()) {
           return { ok: false, error: 'NEW_SESSION_REQUIRED', message: 'A new academic session must be selected to complete session rollover.' };
         }
 
         const rolloverTx = db.transaction(() => {
+          const archiveResult = closeOutgoingTerm('session_rollover');
           const students = db.prepare("SELECT id, name, class_name AS class, COALESCE(class_arm, '') AS class_arm, COALESCE(enrollment_status, 'active') AS enrollment_status, session_history FROM students WHERE (enrollment_status = 'active' OR enrollment_status IS NULL OR enrollment_status = '')").all();
           let promoted = 0, graduated = 0;
 
@@ -12957,11 +13211,11 @@ if (app) {
           db.prepare("INSERT OR REPLACE INTO system_settings (key,value) VALUES ('current_academic_session',?)").run(newSession.trim());
           db.prepare("INSERT OR REPLACE INTO system_settings (key,value) VALUES ('current_term',?)").run(firstTerm);
 
-          return { promoted, graduated };
+          return { promoted, graduated, archiveResult };
         });
 
-        const { promoted, graduated } = rolloverTx();
-        return { ok: true, mode: 'session_rollover', newSession: newSession.trim(), promoted, graduated };
+        const { promoted, graduated, archiveResult } = rolloverTx();
+        return { ok: true, mode: 'session_rollover', newSession: newSession.trim(), promoted, graduated, archive: archiveResult };
       } catch (err) {
         return { ok: false, error: err.message };
       }
@@ -12978,7 +13232,7 @@ if (app) {
         const currentSession = termRow?.academic_session || '2026/2027';
 
         const rolloverTx = db.transaction(() => {
-          let query = "SELECT id, name, class, class_arm, enrollment_status, session_history FROM students WHERE enrollment_status='active' AND class=?";
+          let query = "SELECT id, name, class_name, class_arm, enrollment_status, session_history FROM students WHERE enrollment_status='active' AND class_name=?";
           const params = [hierarchyClass];
           if (arm) { query += " AND class_arm=?"; params.push(arm); }
 
@@ -13031,7 +13285,7 @@ if (app) {
         const rolloverTx = db.transaction(() => {
           let processed = 0;
           for (const sid of studentIds) {
-            const student = db.prepare("SELECT id, name, class, class_arm, enrollment_status, session_history FROM students WHERE id=?").get(sid);
+            const student = db.prepare("SELECT id, name, class_name, class_arm, enrollment_status, session_history FROM students WHERE id=?").get(sid);
             const resolved = resolveStudentAction(student, action, hierarchy, targetClass, targetArm);
             applyStudentRollover(db, student, resolved, action, currentSession, null);
             processed++;
@@ -13073,7 +13327,7 @@ if (app) {
           student: {
             id: student.id,
             name: student.name,
-            prevClass: student.class,
+            prevClass: student.class_name,
             prevArm: student.class_arm,
             newClass: resolved.newClass,
             newArm: resolved.newArm,

@@ -22,18 +22,18 @@ const GUIDE_FILE_MAP: Record<string, string> = {
 };
 
 const MODULE_DISPLAY_NAMES: Record<string, { title: string; icon: string; tier: string }> = {
-  'fees': { title: 'Financial Hub Guide', icon: '💳', tier: 'Gold & Diamond' },
-  'portal': { title: 'Sovereign Portal Guide', icon: '🔐', tier: 'Gold & Diamond' },
-  'cbt': { title: 'CBT Arena Guide', icon: '💎', tier: 'Diamond Exclusive' },
-  'pulse': { title: 'Nexus Pulse Guide', icon: '📡', tier: 'Gold & Diamond' },
-  'portal-content': { title: 'Portal Content Guide', icon: '📢', tier: 'All Plans' },
-  'results': { title: 'Grading & Results Guide', icon: '📊', tier: 'All Plans' },
-  'print': { title: 'Print Hub Guide', icon: '🖨️', tier: 'All Plans' },
-  'attendance': { title: 'Attendance Guide', icon: '📋', tier: 'Gold & Diamond' },
-  'students': { title: 'Student Directory Guide', icon: '🎓', tier: 'All Plans' },
-  'teachers': { title: 'Teacher Registry Guide', icon: '👨‍🏫', tier: 'All Plans' },
-  'settings': { title: 'Identity settings Guide', icon: '⚙️', tier: 'All Plans' },
-  'classes': { title: 'Class Management Guide', icon: '🏫', tier: 'All Plans' }
+  'fees': { title: 'Financial Hub Guide', icon: '💳', tier: 'All Schools' },
+  'portal': { title: 'Sovereign Portal Guide', icon: '🔐', tier: 'All Schools' },
+  'cbt': { title: 'CBT Arena Guide', icon: '💎', tier: 'All Schools' },
+  'pulse': { title: 'Nexus Pulse Guide', icon: '📡', tier: 'All Schools' },
+  'portal-content': { title: 'Portal Content Guide', icon: '📢', tier: 'All Schools' },
+  'results': { title: 'Grading & Results Guide', icon: '📊', tier: 'All Schools' },
+  'print': { title: 'Print Hub Guide', icon: '🖨️', tier: 'All Schools' },
+  'attendance': { title: 'Attendance Guide', icon: '📋', tier: 'All Schools' },
+  'students': { title: 'Student Directory Guide', icon: '🎓', tier: 'All Schools' },
+  'teachers': { title: 'Teacher Registry Guide', icon: '👨‍🏫', tier: 'All Schools' },
+  'settings': { title: 'Identity settings Guide', icon: '⚙️', tier: 'All Schools' },
+  'classes': { title: 'Class Management Guide', icon: '🏫', tier: 'All Schools' }
 };
 
 export function SetupGuideDrawer({ isOpen, onClose, moduleName }: SetupGuideDrawerProps) {

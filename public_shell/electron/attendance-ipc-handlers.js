@@ -1,6 +1,6 @@
 // ══════════════════════════════════════════════════════════════════════════════
 // Nexus School OS — Attendance IPC Handlers (V2.3)
-// Dual-Layer Attendance & Truancy Detection (Diamond Tier)
+// Dual-Layer Attendance & Truancy Detection
 // ══════════════════════════════════════════════════════════════════════════════
 'use strict';
 
@@ -12,13 +12,8 @@ const {
     getSubjectAttendanceMonitoring,
 } = require('./attendance-monitoring');
 
-module.exports = function registerAttendanceHandlers(database, enqueueWhatsApp, getLicenseTier) {
+module.exports = function registerAttendanceHandlers(database, enqueueWhatsApp) {
     const db = () => database.getDb();
-
-    function isDiamond() {
-        const tier = typeof getLicenseTier === 'function' ? getLicenseTier() : 'Silver';
-        return tier === 'Diamond';
-    }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -145,9 +140,6 @@ module.exports = function registerAttendanceHandlers(database, enqueueWhatsApp, 
     // ── Subject Attendance ────────────────────────────────────────────────────
 
     ipcMain.handle('attendance:save-subject-attendance', (event, { records, date, subject_name, class_name, session, term, marked_by }) => {
-        if (!isDiamond()) {
-            return { ok: false, error: 'Diamond Tier Required' };
-        }
         if (!Array.isArray(records) || records.length === 0) {
             return { ok: true };
         }
@@ -219,9 +211,6 @@ module.exports = function registerAttendanceHandlers(database, enqueueWhatsApp, 
     });
 
     ipcMain.handle('attendance:get-subject-attendance', (event, { class_name, subject_name, date }) => {
-        if (!isDiamond()) {
-            return { ok: true, rows: [] };
-        }
         try {
             const rows = db().prepare(`
                 SELECT sa.student_id, s.name as student_name, sa.status, sa.marked_by
@@ -237,9 +226,6 @@ module.exports = function registerAttendanceHandlers(database, enqueueWhatsApp, 
     });
 
     ipcMain.handle('attendance:get-subject-agg', (event, { student_id, session, term }) => {
-        if (!isDiamond()) {
-            return { ok: true, rows: [] };
-        }
         try {
             const rows = db().prepare(`
                 SELECT subject_name, total_classes, classes_attended,
@@ -257,9 +243,6 @@ module.exports = function registerAttendanceHandlers(database, enqueueWhatsApp, 
     // ── Truancy Radar ─────────────────────────────────────────────────────────
 
     ipcMain.handle('attendance:get-truancy-flags', (event, { class_name } = {}) => {
-        if (!isDiamond()) {
-            return { ok: true, rows: [] };
-        }
         try {
             const query = class_name
                 ? `SELECT tf.*, s.name as student_name, s.class_name FROM truancy_flags tf JOIN students s ON s.id = tf.student_id WHERE UPPER(replace(s.class_name, ' ', '')) = ? ORDER BY tf.flag_count DESC`
@@ -275,9 +258,6 @@ module.exports = function registerAttendanceHandlers(database, enqueueWhatsApp, 
 
     ipcMain.handle('attendance:get-truancy-report', (event, { date, class_name }) => {
         // Returns students marked present (daily) but absent for ≥1 subject on the same date
-        if (!isDiamond()) {
-            return { ok: true, rows: [] };
-        }
         try {
             const rows = db().prepare(`
                 SELECT DISTINCT s.id, s.name, s.class_name,
@@ -301,9 +281,6 @@ module.exports = function registerAttendanceHandlers(database, enqueueWhatsApp, 
     });
 
     ipcMain.handle('attendance:dismiss-truancy-flag', (event, { student_id }) => {
-        if (!isDiamond()) {
-            return { ok: false, error: 'Diamond Tier Required' };
-        }
         try {
             db().prepare("UPDATE truancy_flags SET flag_count = 0, escalation_step = 0, last_flagged = NULL WHERE student_id = ?").run(student_id);
             return { ok: true };

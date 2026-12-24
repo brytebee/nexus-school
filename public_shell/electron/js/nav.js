@@ -83,67 +83,25 @@
       }
 
       window.applyFeatureMasking = function() {
-        const tier = window.currentLicenseTier || "Silver";
-        const tiers = { "Standalone": 1, "Silver": 1, "Gold": 2, "Diamond": 3 };
-        const currentLevel = tiers[tier] || 1;
-
-        // Hide Teachers tab for Standalone
+        // Tier gating retired — ensure all navigation items, teachers tab, and report templates remain unlocked
         const teachersNavItem = document.querySelector('.nav-item[data-view="teachers"]');
         if (teachersNavItem) {
-            if (tier === 'Standalone') {
-                teachersNavItem.style.display = 'none';
-            } else {
-                teachersNavItem.style.display = '';
-            }
+          teachersNavItem.style.display = '';
         }
 
-        // Mask Sidebar Items
         document.querySelectorAll(".nav-item[data-tier]").forEach(item => {
-          const reqTier = item.getAttribute("data-tier");
-          const reqLevel = tiers[reqTier] || 1;
           const lockIcon = item.querySelector(".nav-lock");
-          
-          if (currentLevel < reqLevel) {
-             item.classList.add("locked-feature");
-             item.style.opacity = "0.6";
-             item.style.filter = "grayscale(100%)";
-             if (lockIcon) lockIcon.style.display = "inline";
-          } else {
-             item.classList.remove("locked-feature");
-             item.style.opacity = "1";
-             item.style.filter = "none";
-             if (lockIcon) lockIcon.style.display = "none";
-          }
+          item.classList.remove("locked-feature");
+          item.style.opacity = "1";
+          item.style.filter = "none";
+          if (lockIcon) lockIcon.style.display = "none";
         });
 
-        // Mask Select Options (Result Templates)
         document.querySelectorAll("option[data-tier]").forEach(opt => {
-          const reqTier = opt.getAttribute("data-tier");
-          const reqLevel = tiers[reqTier] || 1;
-          
-          if (currentLevel < reqLevel) {
-             opt.disabled = true;
-             if (!opt.text.includes("🔒")) {
-                opt.dataset.originalText = opt.text;
-                opt.text = "🔒 " + opt.text + " (Locked)";
-             }
-          } else {
-             opt.disabled = false;
-             if (opt.dataset.originalText) {
-                opt.text = opt.dataset.originalText;
-             }
+          opt.disabled = false;
+          if (opt.dataset.originalText) {
+            opt.text = opt.dataset.originalText;
           }
-        });
-
-        // Fallback for selects if current value is disabled
-        ['ph-template', 'rs-template'].forEach(id => {
-            const select = document.getElementById(id);
-            if (select && select.selectedOptions[0] && select.selectedOptions[0].disabled) {
-                select.value = "clean_slate"; // Fall back to classic free
-                if (typeof updateTemplatePreview === "function") {
-                    updateTemplatePreview(select.value, id + '-preview');
-                }
-            }
         });
       };
 
@@ -311,14 +269,7 @@
         btn.onmouseleave = () => { btn.style.background='rgba(255,255,255,0.06)'; btn.style.borderColor='rgba(255,255,255,0.15)'; btn.style.color='rgba(255,255,255,0.5)'; };
 
         btn.onclick = () => {
-          const isDiamond = help.tier === 'Diamond';
-          const tierColor  = isDiamond ? '#00e5ff' : '#ffd700';
-          const tierBg     = isDiamond ? 'rgba(0,229,255,0.1)' : 'rgba(255,215,0,0.1)';
-          const tierBorder = isDiamond ? 'rgba(0,229,255,0.3)' : 'rgba(255,215,0,0.3)';
-          const tierEmoji  = isDiamond ? '💎' : '🥇';
-          const tierBadge  = help.tier
-            ? '<span style="font-size:11px;font-weight:700;padding:3px 10px;border-radius:20px;background:' + tierBg + ';color:' + tierColor + ';border:1px solid ' + tierBorder + ';">' + tierEmoji + ' ' + help.tier + ' Tier</span>'
-            : '<span style="font-size:11px;font-weight:700;padding:3px 10px;border-radius:20px;background:rgba(16,185,129,0.1);color:#10b981;border:1px solid rgba(16,185,129,0.3);">✅ All Plans</span>';
+          const tierBadge = '<span style="font-size:11px;font-weight:700;padding:3px 10px;border-radius:20px;background:rgba(16,185,129,0.1);color:#10b981;border:1px solid rgba(16,185,129,0.3);">✅ Included for All Schools</span>';
 
           Swal.fire({
             html: '<div style="text-align:left;font-family:\'Inter\',sans-serif;"><div style="display:flex;align-items:center;gap:12px;margin-bottom:16px;"><span style="font-size:36px;line-height:1;">' + help.icon + '</span><div><div style="font-size:17px;font-weight:800;color:#fff;margin-bottom:6px;">' + help.title + '</div>' + tierBadge + '</div></div><p style="font-size:13px;color:rgba(255,255,255,0.6);line-height:1.7;margin:0;">' + help.desc + '</p></div>',
@@ -343,14 +294,7 @@
           Swal.fire({ title: 'No Help Available', text: 'There is no feature guide for this screen yet.', background: '#0d1235', color: '#fff', showCloseButton: true, showConfirmButton: false });
           return;
         }
-        const isDiamond = help.tier === 'Diamond';
-        const tierColor  = isDiamond ? '#00e5ff' : '#ffd700';
-        const tierBg     = isDiamond ? 'rgba(0,229,255,0.1)' : 'rgba(255,215,0,0.1)';
-        const tierBorder = isDiamond ? 'rgba(0,229,255,0.3)' : 'rgba(255,215,0,0.3)';
-        const tierEmoji  = isDiamond ? '💎' : '🥇';
-        const tierBadge  = help.tier
-          ? '<span style="font-size:11px;font-weight:700;padding:3px 10px;border-radius:20px;background:' + tierBg + ';color:' + tierColor + ';border:1px solid ' + tierBorder + ';">' + tierEmoji + ' ' + help.tier + ' Tier</span>'
-          : '<span style="font-size:11px;font-weight:700;padding:3px 10px;border-radius:20px;background:rgba(16,185,129,0.1);color:#10b981;border:1px solid rgba(16,185,129,0.3);">✅ All Plans</span>';
+        const tierBadge  = '<span style="font-size:11px;font-weight:700;padding:3px 10px;border-radius:20px;background:rgba(16,185,129,0.1);color:#10b981;border:1px solid rgba(16,185,129,0.3);">✅ Included for All Schools</span>';
         Swal.fire({
           html: '<div style="text-align:left;font-family:\'Inter\',sans-serif;max-height:55vh;overflow-y:auto;"><div style="display:flex;align-items:center;gap:12px;margin-bottom:14px;"><span style="font-size:36px;line-height:1;">' + help.icon + '</span><div><div style="font-size:17px;font-weight:800;color:#fff;margin-bottom:6px;">' + help.title + '</div>' + tierBadge + '</div></div><div style="font-size:13px;color:rgba(255,255,255,0.65);line-height:1.75;">' + help.desc + '</div></div>',
           background: '#0d1235',
@@ -365,7 +309,7 @@
       const MODULE_GUIDES = {
         fees: {
           title: "Financial Hub Setup Guide",
-          tier: "Gold & Diamond Tiers Required",
+          tier: "Included for All Schools",
           icon: "💳",
           steps: [
             {
@@ -381,18 +325,18 @@
               desc: "Select a student in the <strong>📋 Fee Roster</strong> list, click <strong>Record Payment</strong>, log the details, and automatically generate print-ready, high-fidelity payment receipts."
             },
             {
-              title: "Step 4: Secure the Fee Shield (Diamond Exclusive 💎)",
+              title: "Step 4: Secure the Fee Shield",
               desc: "Enable the automated <em>Fee Shield</em> under settings to block students with outstanding debts from printing final terminal report cards."
             },
             {
-              title: "Step 5: Active Pulse Reminders (Diamond Exclusive 💎)",
+              title: "Step 5: Active Pulse Reminders",
               desc: "Connect Nexus Pulse to automatically dispatch personalized fee ledger notifications and reminder digests to parent phones via WhatsApp."
             }
           ]
         },
         cbt: {
           title: "CBT Arena Deployment Guide",
-          tier: "Diamond Tier Required Only",
+          tier: "Included for All Schools",
           icon: "💎",
           steps: [
             {
@@ -415,7 +359,7 @@
         },
         portal: {
           title: "Parent Portal Broadcast Guide",
-          tier: "Gold (Sync) & Diamond (Live Sync)",
+          tier: "Included for All Schools",
           icon: "🔐",
           steps: [
             {
@@ -431,14 +375,14 @@
               desc: "The system automatically pairs each student's registered parent WhatsApp number with their secure terminal access PIN to safeguard school database entries."
             },
             {
-              title: "Step 4: Start Cloud Bridge Broadcasting (Diamond Exclusive 💎)",
+              title: "Step 4: Start Cloud Bridge Broadcasting",
               desc: "Keep the Parent Portal actively synchronized 24/7. Even when your desktop computer is off, our Cloud Bridge preserves terminal grades, records, and invoices securely on the web."
             }
           ]
         },
         analytics: {
-          title: "Elite Analytics Intelligence Guide",
-          tier: "Diamond Tier Required Only",
+          title: "Analytics & Archive Intelligence Guide",
+          tier: "Included for All Schools",
           icon: "📈",
           steps: [
             {

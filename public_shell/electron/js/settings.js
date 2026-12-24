@@ -85,11 +85,11 @@
           if (_psWrap) { _psWrap.style.display = "none"; }
         }
 
-        // Update tier badge
+        // Update suite badge (tier gating retired)
         const tierBadge = document.getElementById("stamp-tier-badge");
         if (tierBadge) {
-          tierBadge.textContent = _schoolTier;
-          tierBadge.style.color = (_schoolTier === "Gold" || _schoolTier === "Diamond") ? "#ffd700" : "#00E5FF";
+          tierBadge.textContent = "All Schools";
+          tierBadge.style.color = "#00E5FF";
         }
 
         // Render stamps now that identity is loaded
@@ -112,8 +112,8 @@
           } catch(e) { console.warn('[Settings] Pipeline hydration failed:', e); }
         }
 
-        // ── S8-4: Load SMTP config for Gold/Diamond schools ──────────────
-        if (_schoolTier === 'Gold' || _schoolTier === 'Diamond') {
+        // ── S8-4: Load SMTP config for all schools (tier gating retired) ──
+        {
           const smtpCard = document.getElementById('smtp-settings-card');
           if (smtpCard) smtpCard.style.display = 'block';
           try {
@@ -283,11 +283,11 @@
         _stampCustomColor = identity.stampCustomColor || null;
         renderStampGallery();
 
-        // Tier badge
+        // Suite badge (tier gating retired)
         const tierBadge = document.getElementById("stamp-tier-badge");
         if (tierBadge) {
-          tierBadge.textContent  = _schoolTier;
-          tierBadge.style.color  = (_schoolTier === "Gold" || _schoolTier === "Diamond") ? "#ffd700" : "#00E5FF";
+          tierBadge.textContent  = "All Schools";
+          tierBadge.style.color  = "#00E5FF";
         }
       }
 
@@ -321,7 +321,7 @@
             opt.innerHTML = `<div style="height:60px;display:flex;align-items:center;justify-content:center;font-size:24px;">🚫</div><span class="stamp-option-label">${s.label}</span>`;
           } else {
             try {
-              const color = _stampCustomColor || (_schoolTier === "Silver" ? "#0D47A1" : (_currentIdentity?.themePrimary || "#1A237E"));
+              const color = _stampCustomColor || _currentIdentity?.themePrimary || "#1A237E";
               console.log(`[Settings:stamps] fetching preview for "${s.id}" color=${color}`);
               const preview = await window.electronAPI.getStampPreview({ style: s.id, color });
               console.log(`[Settings:stamps] preview OK for "${s.id}" — length:`, preview?.length);
@@ -334,12 +334,11 @@
           gallery.appendChild(opt);
         }
 
-        // Render Color Gating
-        const canColor = (_schoolTier === "Gold" || _schoolTier === "Diamond");
-        colorList.className = `color-swatch-list ${!canColor ? 'tier-locked' : ''}`;
+        // Custom stamp colors unlocked for all schools (tier gating retired)
+        colorList.className = 'color-swatch-list';
         
         const colorSection = document.getElementById("stamp-color-section");
-        if (colorSection) colorSection.style.display = canColor ? "block" : "none";
+        if (colorSection) colorSection.style.display = "block";
 
         const colors = [
           { id: "red", color: "#D32F2F" },
