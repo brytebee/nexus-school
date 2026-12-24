@@ -11,6 +11,10 @@ const {
     getClassDailyMonitoring,
     getSubjectAttendanceMonitoring,
 } = require('./attendance-monitoring');
+const termLock = require('@nexus/engine').termLock || (() => {
+    try { return require('../../private_engine/src/termLock'); }
+    catch (_) { return require('@nexus/engine/src/termLock'); }
+})();
 
 module.exports = function registerAttendanceHandlers(database, enqueueWhatsApp) {
     const db = () => database.getDb();
@@ -145,14 +149,25 @@ module.exports = function registerAttendanceHandlers(database, enqueueWhatsApp) 
         }
         const database = db();
 
+        try {
+            termLock.assertTermOpen(database, session, term);
+            termLock.assertDateNotInClosedTerm(database, date);
+        } catch (lockErr) {
+            return { ok: false, code: termLock.TERM_CLOSED_ERROR_CODE, error: lockErr.message };
+        }
+
         const checkExisting = database.prepare(`
             SELECT status FROM subject_attendance
             WHERE student_id = ? AND subject_name = ? AND date = ?
         `);
         const insertRaw = database.prepare(`
-            INSERT INTO subject_attendance (student_id, subject_name, class_name, date, status, marked_by)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(student_id, subject_name, date) DO UPDATE SET status = excluded.status, marked_by = excluded.marked_by
+            INSERT INTO subject_attendance (student_id, subject_name, class_name, date, status, marked_by, academic_session, term)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(student_id, subject_name, date) DO UPDATE SET
+                status = excluded.status,
+                marked_by = excluded.marked_by,
+                academic_session = excluded.academic_session,
+                term = excluded.term
         `);
         const insertNewAgg = database.prepare(`
             INSERT INTO subject_attendance_agg (student_id, subject_name, academic_session, term, total_classes, classes_attended)
@@ -179,7 +194,7 @@ module.exports = function registerAttendanceHandlers(database, enqueueWhatsApp) 
                 const normStatus = String(r.status || 'absent').trim().toLowerCase();
                 const safeStatus = (normStatus === 'present' || normStatus === 'late' || normStatus === 'absent') ? normStatus : 'absent';
                 const prev = checkExisting.get(r.student_id, subject_name, date);
-                insertRaw.run(r.student_id, subject_name, class_name, date, safeStatus, marked_by || 'Teacher');
+                insertRaw.run(r.student_id, subject_name, class_name, date, safeStatus, marked_by || 'Teacher', session || null, term || null);
 
                 const newAttended = (safeStatus === 'present' || safeStatus === 'late') ? 1 : 0;
                 if (!prev) {
@@ -206,7 +221,11 @@ module.exports = function registerAttendanceHandlers(database, enqueueWhatsApp) 
             return { ok: true };
         } catch (err) {
             console.error('[Attendance] save-subject-attendance error:', err);
-            return { ok: false, error: err.message };
+            return {
+                ok: false,
+                ...(termLock.isTermClosedError(err) ? { code: termLock.TERM_CLOSED_ERROR_CODE } : {}),
+                error: err.message,
+            };
         }
     });
 

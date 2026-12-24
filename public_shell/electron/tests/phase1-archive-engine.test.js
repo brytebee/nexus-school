@@ -5,6 +5,7 @@ const archiveEngine = require('../../../private_engine/src/archiveEngine');
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 function freshDb() {
+  if (typeof database.close === 'function') database.close();
   const db = database.init(':memory:');
   const wipe = [
     'teacher_term_assignments',
@@ -170,8 +171,8 @@ describe('Phase 1: Historical Archive Engine & 150-Day Purge Authority', () => {
   it('blocks teacher purge when closed-term assignment or grade attribution exists', () => {
     const hiredAt = new Date(NOW - 20 * DAY_MS).toISOString();
     db.prepare(`INSERT INTO teachers (id, name, hired_at) VALUES ('t-hist', 'Hist Teacher', ?)`).run(hiredAt);
-    db.prepare(`INSERT INTO term_calendars (academic_session, term, is_closed) VALUES ('2025/2026', 'First Term', 1)`).run();
     db.prepare(`INSERT INTO student_records (student_id, subject, assessment, score, teacher_id, academic_session, term) VALUES ('s-1', 'Maths', 'FULL', 80, 't-hist', '2025/2026', 'First Term')`).run();
+    db.prepare(`INSERT INTO term_calendars (academic_session, term, is_closed) VALUES ('2025/2026', 'First Term', 1)`).run();
     const res = archiveEngine.canSchoolSuperAdminPurgeTeacher(db, 't-hist', NOW);
     expect(res.eligible).toBe(false);
     expect(res.reason).toBe('HAS_CLOSED_TERM_HISTORY');

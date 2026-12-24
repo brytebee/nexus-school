@@ -33,6 +33,53 @@ const archiveEngine = require("@nexus/engine").archiveEngine || (() => {
   try { return require("../../private_engine/src/archiveEngine"); }
   catch (_) { return require("@nexus/engine/src/archiveEngine"); }
 })();
+const termLock = require("@nexus/engine").termLock || (() => {
+  try { return require("../../private_engine/src/termLock"); }
+  catch (_) { return require("@nexus/engine/src/termLock"); }
+})();
+
+function termClosedIpcResponse(errOrSession, term, detail) {
+  const err = errOrSession instanceof Error
+    ? errOrSession
+    : termLock.createTermClosedError(errOrSession, term, detail);
+  return { ok: false, code: termLock.TERM_CLOSED_ERROR_CODE, error: err.message };
+}
+
+function resolveOpenPaymentTarget(db, requestedSession, requestedTerm) {
+  const activeCfg = db.prepare("SELECT academic_session, term FROM school_term_config WHERE id = 1").get() || {};
+  const activeSession = activeCfg.academic_session || '';
+  const activeTerm = activeCfg.term || '';
+  const targetSession = requestedSession || activeSession;
+  const targetTerm = requestedTerm || activeTerm;
+
+  if (!termLock.isTermClosed(db, targetSession, targetTerm)) {
+    return {
+      redirected: false,
+      writeSession: targetSession,
+      writeTerm: targetTerm,
+      entryType: 'term_fee',
+      appliesToSession: null,
+      appliesToTerm: null,
+    };
+  }
+
+  if (!activeSession || !activeTerm || termLock.isTermClosed(db, activeSession, activeTerm)) {
+    throw termLock.createTermClosedError(
+      targetSession,
+      targetTerm,
+      `Term "${targetTerm} (${targetSession})" is closed and there is no active open term to accept an arrears settlement.`
+    );
+  }
+
+  return {
+    redirected: true,
+    writeSession: activeSession,
+    writeTerm: activeTerm,
+    entryType: 'arrears_settlement',
+    appliesToSession: targetSession,
+    appliesToTerm: targetTerm,
+  };
+}
 const scholar = require("@nexus/engine").scholar || require("@nexus/engine/src/scholar");
 const attendanceLib = require("./src/lib/attendance");
 const { startServer, setSchoolConfig, setSchoolLicense, setActivationStatus, revokeDevice, logActivity,
@@ -2296,11 +2343,21 @@ ipcMain.handle('fee-structure:get-all', (event, { className } = {}) => {
     return db.prepare('SELECT * FROM fee_structures ORDER BY class_name ASC, item_name ASC').all();
 });
 
-ipcMain.handle('fee-structure:upsert-item', (event, { id, className, itemName, amount, term, bankAccountId, isOptional }) => {
+ipcMain.handle('fee-structure:upsert-item', (event, { id, className, itemName, amount, term, bankAccountId, isOptional, academicSession }) => {
     const db = database.getDb();
     const adminId = currentAdminSession ? currentAdminSession.id : null;
     const bankId = bankAccountId || null;
     const optional = isOptional ? 1 : 0;
+
+    if (id) {
+        const existing = db.prepare('SELECT academic_session, term FROM fee_structures WHERE id = ?').get(id);
+        if (existing?.academic_session && existing?.term && termLock.isTermClosed(db, existing.academic_session, existing.term)) {
+            return termClosedIpcResponse(existing.academic_session, existing.term);
+        }
+    }
+    if (academicSession && term && termLock.isTermClosed(db, academicSession, term)) {
+        return termClosedIpcResponse(academicSession, term);
+    }
 
     if (id) {
         db.prepare('UPDATE fee_structures SET class_name=?, item_name=?, amount=?, term=?, bank_account_id=?, is_optional=? WHERE id=?')
@@ -2308,8 +2365,8 @@ ipcMain.handle('fee-structure:upsert-item', (event, { id, className, itemName, a
         db.prepare("INSERT INTO audit_logs (admin_id, action, target, details) VALUES (?, 'UPDATE_FEE_ITEM', 'fee_structures', ?)").run(adminId, `Updated ${itemName} for ${className} (₦${amount})`);
         return { ok: true, id };
     }
-    const result = db.prepare('INSERT OR REPLACE INTO fee_structures (class_name, item_name, amount, term, bank_account_id, is_optional) VALUES (?,?,?,?,?,?)')
-      .run(className, itemName, amount, term || 'All Terms', bankId, optional);
+    const result = db.prepare('INSERT OR REPLACE INTO fee_structures (class_name, item_name, amount, term, bank_account_id, is_optional, academic_session) VALUES (?,?,?,?,?,?,?)')
+      .run(className, itemName, amount, term || 'All Terms', bankId, optional, academicSession || '');
     db.prepare("INSERT INTO audit_logs (admin_id, action, target, details) VALUES (?, 'ADD_FEE_ITEM', 'fee_structures', ?)").run(adminId, `Added ${itemName} for ${className} (₦${amount})`);
     return { ok: true, id: result.lastInsertRowid };
 });
@@ -2317,6 +2374,9 @@ ipcMain.handle('fee-structure:upsert-item', (event, { id, className, itemName, a
 ipcMain.handle('fee-structure:delete-item', (event, id) => {
     const db = database.getDb();
     const item = db.prepare('SELECT * FROM fee_structures WHERE id = ?').get(id);
+    if (item?.academic_session && item?.term && termLock.isTermClosed(db, item.academic_session, item.term)) {
+        return termClosedIpcResponse(item.academic_session, item.term);
+    }
     db.prepare('DELETE FROM fee_structures WHERE id = ?').run(id);
     
     if (item) {
@@ -2335,6 +2395,9 @@ ipcMain.handle('fee-structure:apply-to-class', (event, { className, academicSess
     }
     const session = academicSession || termConfig.academic_session;
     const activeTerm = term || termConfig.term;
+    if (termLock.isTermClosed(db, session, activeTerm)) {
+        return termClosedIpcResponse(session, activeTerm);
+    }
 
     const students = db.prepare("SELECT id, class_name, class_arm FROM students WHERE UPPER(replace(class_name || COALESCE(' ' || NULLIF(class_arm, ''), ''), ' ', '')) = ?").all(className.replace(/\s+/g, '').toUpperCase());
     if (students.length === 0) return { ok: false, error: 'No students in class', count: 0 };
@@ -2404,6 +2467,14 @@ ipcMain.handle('fees:refund', async (event, { studentId, txRef, amount, reason }
     const tx = db.prepare("SELECT * FROM fee_transactions WHERE reference_number = ? AND student_id = ?").get(txRef, studentId);
     if (!tx) {
         return { ok: false, error: `Transaction with reference ${txRef} not found for this student.` };
+    }
+    // Check immutability BEFORE initiating Paystack API refund
+    if (termLock.isTermClosed(db, tx.academic_session, tx.term)) {
+        return termClosedIpcResponse(
+            tx.academic_session,
+            tx.term,
+            `Cannot refund transaction ${txRef} because ${tx.term} (${tx.academic_session}) is closed and immutable.`
+        );
     }
 
     const totalRefundedRow = db.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM fee_refunds WHERE tx_ref = ? AND status = 'success'").get(txRef);
@@ -2822,6 +2893,9 @@ ipcMain.handle('fee-structure:add-adjustment', (event, data) => {
     const termConfig = db.prepare('SELECT * FROM school_term_config WHERE id = 1').get();
     const session = data.academicSession || termConfig.academic_session;
     const term = data.term || termConfig.term;
+    if (termLock.isTermClosed(db, session, term)) {
+        return termClosedIpcResponse(session, term);
+    }
     const adminName = data.approvedBy || currentAdminSession?.name || 'Admin';
 
     db.transaction(() => {
@@ -2841,6 +2915,9 @@ ipcMain.handle('fee-structure:delete-adjustment', (event, id) => {
     const db = database.getDb();
     const adj = db.prepare('SELECT * FROM fee_adjustments WHERE id = ?').get(id);
     if (adj) {
+        if (termLock.isTermClosed(db, adj.academic_session, adj.term)) {
+            return termClosedIpcResponse(adj.academic_session, adj.term);
+        }
         db.transaction(() => {
             db.prepare('DELETE FROM fee_adjustments WHERE id = ?').run(id);
             recalculateStudentTotalBilled(db, adj.student_id, adj.academic_session, adj.term);
@@ -2930,8 +3007,12 @@ async function processSuccessfulPayment(ref, amountInKobo, transactionId = null)
   let remainingPaid = totalPaidNaira;
 
   const termConfig = db.prepare("SELECT * FROM school_term_config WHERE id = 1").get();
-  const academicSession = termConfig.academic_session;
-  const term = termConfig.term;
+  const payTarget = resolveOpenPaymentTarget(db, session.academic_session || termConfig.academic_session, session.term || termConfig.term);
+  const academicSession = payTarget.writeSession;
+  const term = payTarget.writeTerm;
+  const payNoteSuffix = payTarget.redirected
+    ? ` [Arrears settlement for ${payTarget.appliesToTerm} ${payTarget.appliesToSession}]`
+    : '';
 
   const receiptRecords = [];
 
@@ -2958,14 +3039,14 @@ async function processSuccessfulPayment(ref, amountInKobo, transactionId = null)
 
       try {
         db.prepare(`
-          INSERT INTO fee_transactions (student_id, academic_session, term, amount, payment_method, reference_number, note)
-          VALUES (?, ?, ?, ?, 'paystack', ?, ?)
-        `).run(studentId, academicSession, term, allocation, ref, "Online Payment via Paystack (Auto-Verified)");
+          INSERT INTO fee_transactions (student_id, academic_session, term, amount, payment_method, reference_number, note, entry_type, applies_to_session, applies_to_term)
+          VALUES (?, ?, ?, ?, 'paystack', ?, ?, ?, ?, ?)
+        `).run(studentId, academicSession, term, allocation, ref, "Online Payment via Paystack (Auto-Verified)" + payNoteSuffix, payTarget.entryType, payTarget.appliesToSession, payTarget.appliesToTerm);
       } catch (pmErr) {
         db.prepare(`
-          INSERT INTO fee_transactions (student_id, academic_session, term, amount, payment_method, reference_number, note)
-          VALUES (?, ?, ?, ?, 'transfer', ?, ?)
-        `).run(studentId, academicSession, term, allocation, ref, "Online Payment via Paystack (Auto-Verified)");
+          INSERT INTO fee_transactions (student_id, academic_session, term, amount, payment_method, reference_number, note, entry_type, applies_to_session, applies_to_term)
+          VALUES (?, ?, ?, ?, 'transfer', ?, ?, ?, ?, ?)
+        `).run(studentId, academicSession, term, allocation, ref, "Online Payment via Paystack (Auto-Verified)" + payNoteSuffix, payTarget.entryType, payTarget.appliesToSession, payTarget.appliesToTerm);
       }
 
       const { total_paid_sum } = db.prepare(`
@@ -4652,8 +4733,13 @@ ipcMain.handle("insert-score", async (event, { studentId, subject, componentKey,
     const term = (event && event.term) || activeTermConfig.term || "First Term";
 
     ensureTermCalendarSchema(db);
-    const calRow = db.prepare("SELECT is_closed FROM term_calendars WHERE academic_session = ? AND term = ?").get(academic_session, term);
-    const isTermClosed = calRow && calRow.is_closed === 1;
+    if (termLock.isTermClosed(db, academic_session, term)) {
+      return termClosedIpcResponse(
+        academic_session,
+        term,
+        `Cannot save or add grades in closed term (${term} ${academic_session}).`
+      );
+    }
 
     db.transaction(() => {
       // 1. Fetch existing record to load current breakdown
@@ -4670,15 +4756,6 @@ ipcMain.handle("insert-score", async (event, { studentId, subject, componentKey,
       }
       const prevBreakdownStr = JSON.stringify(breakdown);
       const prevScore = existing ? existing.score : null;
-
-      // Immutability Guard: If term is closed, only allow entry if component was previously unset/null
-      if (isTermClosed) {
-        const val = breakdown[cleanCompKey];
-        const isAlreadyRecorded = (typeof val === 'number') || (val !== undefined && val !== null && val !== "");
-        if (isAlreadyRecorded) {
-          throw new Error(`GRADE_IMMUTABLE: Cannot overwrite finalized grade component '${cleanCompKey}' in closed term (${term} ${academic_session}).`);
-        }
-      }
 
       // 2. Update the specific component
       breakdown[cleanCompKey] = Math.round((Number(score) || 0) * 100) / 100;
@@ -6143,11 +6220,14 @@ ipcMain.handle('ils:insert-pac-score', (event, { studentId, subject, packNumber,
     const passed = scoreNum >= 80 ? 1 : 0;
 
     ensureTermCalendarSchema(db);
-    const calRow = db.prepare("SELECT is_closed FROM term_calendars WHERE academic_session = ? AND term = ?").get(academic_session, term);
-    const prevIls = db.prepare("SELECT id, score FROM ils_records WHERE student_id = ? AND academic_session = ? AND term = ? AND subject = ? AND pack_number = ?").get(studentId, academic_session, term, subject.trim(), packNum);
-    if (calRow && calRow.is_closed === 1 && prevIls) {
-      return { ok: false, error: `PAC_IMMUTABLE: Pack ${packNum} score has already been recorded for closed term (${term} ${academic_session}).` };
+    if (termLock.isTermClosed(db, academic_session, term)) {
+      return termClosedIpcResponse(
+        academic_session,
+        term,
+        `Cannot record or modify PAC ${packNum} score in closed term (${term} ${academic_session}).`
+      );
     }
+    const prevIls = db.prepare("SELECT id, score FROM ils_records WHERE student_id = ? AND academic_session = ? AND term = ? AND subject = ? AND pack_number = ?").get(studentId, academic_session, term, subject.trim(), packNum);
 
     const actorId = currentAdminSession?.username ? `ADMIN:${currentAdminSession.username}` : 'DESKTOP_ADMIN';
     const actorName = currentAdminSession?.username || 'Desktop Admin';
@@ -6237,13 +6317,17 @@ ipcMain.handle('ils:get-verse-count', (event, studentId) => {
 });
 
 /** ils:set-verse-count — upsert verse memory count for a student */
-ipcMain.handle('ils:set-verse-count', (event, { studentId, count }) => {
+ipcMain.handle('ils:set-verse-count', (event, { studentId, count, academic_session: reqSession, term: reqTerm }) => {
   try {
     const db         = database.getDb();
     ensureIlsSchema(db);
     const termConfig = db.prepare("SELECT academic_session, term FROM school_term_config WHERE id = 1").get();
     if (!termConfig) return { ok: false, error: 'School term not configured' };
-    const { academic_session, term } = termConfig;
+    const academic_session = reqSession || termConfig.academic_session;
+    const term = reqTerm || termConfig.term;
+    if (termLock.isTermClosed(db, academic_session, term)) {
+      return termClosedIpcResponse(academic_session, term);
+    }
     db.prepare(`
       INSERT INTO ils_verse_memory (student_id, academic_session, term, verse_count)
       VALUES (?, ?, ?, ?)
@@ -6499,6 +6583,36 @@ ipcMain.handle("archive:list-term-calendars", () => {
   }
 });
 
+ipcMain.handle("archive:is-term-closed", (_event, { academic_session, session, term, date } = {}) => {
+  try {
+    const db = database.getDb();
+    ensureTermCalendarSchema(db);
+    const targetSession = academic_session || session || null;
+    if (date && (!targetSession || !term)) {
+      const closedByDate = termLock.findClosedTermByDate(db, date);
+      return {
+        ok: true,
+        isClosed: !!closedByDate,
+        closedTerm: closedByDate || null,
+        code: closedByDate ? termLock.TERM_CLOSED_ERROR_CODE : null,
+      };
+    }
+    const isClosed = termLock.isTermClosed(db, targetSession, term);
+    const nextTermClosed = isClosed ? termLock.isNextTermClosed(db, targetSession, term) : false;
+    return {
+      ok: true,
+      isClosed,
+      nextTermClosed,
+      nextResumptionEditable: isClosed ? !nextTermClosed : true,
+      academic_session: targetSession,
+      term: term || null,
+      code: isClosed ? termLock.TERM_CLOSED_ERROR_CODE : null,
+    };
+  } catch (err) {
+    return { ok: false, error: err.message, isClosed: false };
+  }
+});
+
 // ── V2: Term Configuration & Historical Calendars ─────────────────────────────
 function ensureTermCalendarSchema(db) {
   if (!db) return;
@@ -6604,15 +6718,43 @@ ipcMain.handle("save-term-config", (event, config) => {
     ensureTermCalendarSchema(db);
 
     // ── Immutability Guard: Closed Terms Calendar Dates Cannot Be Modified ────
+    // term_start_date, term_end_date, school_days_open, snapshot_hash, is_closed stay frozen.
+    // next_resumption_date / resumption_date remains editable ONLY until the next term closes.
     const existingCal = db.prepare("SELECT * FROM term_calendars WHERE academic_session = ? AND term = ?").get(cleanSession, cleanTerm);
     if (existingCal && existingCal.is_closed === 1) {
-      const datesChanged = (
+      const coreDatesChanged = (
         (config.term_start_date !== undefined && (config.term_start_date || '') !== (existingCal.term_start_date || '')) ||
         (config.term_end_date !== undefined && (config.term_end_date || '') !== (existingCal.term_end_date || '')) ||
-        (config.resumption_date !== undefined && (config.resumption_date || '') !== (existingCal.resumption_date || ''))
+        (config.school_days_open !== undefined && Number(config.school_days_open) !== Number(existingCal.school_days_open || 0))
       );
-      if (datesChanged) {
-        return { ok: false, error: "IMMUTABLE_CALENDAR: Term calendar dates for closed terms cannot be modified." };
+      if (coreDatesChanged) {
+        return termClosedIpcResponse(
+          cleanSession,
+          cleanTerm,
+          "Term start/end dates and school days open for closed terms cannot be modified."
+        );
+      }
+
+      const incomingNextResump = config.next_resumption_date !== undefined
+        ? (config.next_resumption_date || '')
+        : (config.resumption_date !== undefined ? (config.resumption_date || '') : undefined);
+      const resumpChanged = incomingNextResump !== undefined && (
+        incomingNextResump !== (existingCal.next_resumption_date || '') ||
+        incomingNextResump !== (existingCal.resumption_date || '')
+      );
+      if (resumpChanged) {
+        if (termLock.isNextTermClosed(db, cleanSession, cleanTerm)) {
+          return termClosedIpcResponse(
+            cleanSession,
+            cleanTerm,
+            "Next resumption date is locked because a subsequent term has already been closed."
+          );
+        }
+        db.prepare(`
+          UPDATE term_calendars
+          SET next_resumption_date = ?, resumption_date = ?, updated_at = datetime('now')
+          WHERE academic_session = ? AND term = ?
+        `).run(incomingNextResump, incomingNextResump, cleanSession, cleanTerm);
       }
     } else {
       // Upsert term calendar for open/active terms
@@ -6940,6 +7082,16 @@ ipcMain.handle("fees:clear-data", (event, { scope, academic_session, term }) => 
 
   const db = database.getDb();
   try {
+    if (scope === "term" && termLock.isTermClosed(db, academic_session, term)) {
+      return termClosedIpcResponse(academic_session, term, `Cannot clear financial data for closed term (${term} ${academic_session}).`);
+    }
+    if (scope === "session" && termLock.hasClosedTermsInSession(db, academic_session)) {
+      return termClosedIpcResponse(academic_session, null, `Cannot clear financial data for session ${academic_session} because it contains closed immutable terms.`);
+    }
+    if (scope === "all" && termLock.hasAnyClosedTerm(db)) {
+      return termClosedIpcResponse(null, null, "Cannot clear all financial data because one or more historical terms are closed and immutable.");
+    }
+
     let counts = { fees: 0, transactions: 0, adjustments: 0, structures: null };
     db.transaction(() => {
       if (scope === "term") {
@@ -7018,6 +7170,14 @@ ipcMain.handle("assets:clear", (event, { asset }) => {
     return { ok: false, error: "Unknown asset type." };
   }
 
+  if (['grades', 'attendance', 'fees', 'students', 'teachers'].includes(asset) && termLock.hasAnyClosedTerm(db)) {
+    return termClosedIpcResponse(
+      null,
+      null,
+      `Cannot wipe "${asset}" because one or more historical terms are closed and immutable.`
+    );
+  }
+
   try {
     db.transaction(clearActions[asset])();
     
@@ -7046,6 +7206,9 @@ ipcMain.handle("assets:clear", (event, { asset }) => {
 ipcMain.handle("fees:upsert", (event, { student_id, academic_session, term, total_billed, total_paid, next_due_date }) => {
   try {
     const db = database.getDb();
+    if (termLock.isTermClosed(db, academic_session, term)) {
+      return termClosedIpcResponse(academic_session, term);
+    }
     const billed = Number(total_billed) || 0;
     const paid   = Number(total_paid)   || 0;
     const status = feeCalculator.computeFeeStatus(billed, paid);
@@ -7075,21 +7238,33 @@ ipcMain.handle("fees:record-payment", async (event, { student_id, academic_sessi
     const db = database.getDb();
     const amt = Number(amount);
     if (!amt || amt <= 0) return { ok: false, error: "Invalid payment amount." };
+
+    const payTarget = resolveOpenPaymentTarget(db, academic_session, term);
+    const writeSession = payTarget.writeSession;
+    const writeTerm = payTarget.writeTerm;
+    const resolvedNote = payTarget.redirected
+      ? `${note ? note + " " : ""}[Arrears settlement for ${payTarget.appliesToTerm} ${payTarget.appliesToSession}]`
+      : (note || "");
+
     db.transaction(() => {
       db.prepare(`
-        INSERT INTO fee_transactions (student_id, academic_session, term, amount, payment_method, reference_number, note)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).run(student_id, academic_session, term, amt, payment_method || "cash", reference_number || "", note || "");
+        INSERT INTO fee_transactions (student_id, academic_session, term, amount, payment_method, reference_number, note, entry_type, applies_to_session, applies_to_term)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        student_id, writeSession, writeTerm, amt,
+        payment_method || "cash", reference_number || "", resolvedNote,
+        payTarget.entryType, payTarget.appliesToSession, payTarget.appliesToTerm
+      );
 
       const { total_paid } = db.prepare(`
         SELECT COALESCE(SUM(amount), 0) AS total_paid FROM fee_transactions
         WHERE student_id = ? AND academic_session = ? AND term = ?
-      `).get(student_id, academic_session, term);
+      `).get(student_id, writeSession, writeTerm);
 
       const existing = db.prepare(`
         SELECT COALESCE(total_billed, 0) AS total_billed FROM student_fees
         WHERE student_id = ? AND academic_session = ? AND term = ?
-      `).get(student_id, academic_session, term) || { total_billed: 0 };
+      `).get(student_id, writeSession, writeTerm) || { total_billed: 0 };
 
       const status = feeCalculator.computeFeeStatus(existing.total_billed, total_paid);
 
@@ -7100,7 +7275,7 @@ ipcMain.handle("fees:record-payment", async (event, { student_id, academic_sessi
           total_paid = excluded.total_paid,
           status     = excluded.status,
           updated_at = datetime('now')
-      `).run(student_id, academic_session, term, existing.total_billed, total_paid, status);
+      `).run(student_id, writeSession, writeTerm, existing.total_billed, total_paid, status);
     })();
 
     // Non-blocking receipt dispatch — UI gets { ok: true } immediately
@@ -7114,7 +7289,7 @@ ipcMain.handle("fees:record-payment", async (event, { student_id, academic_sessi
         const botStatus = pulseBot?.getPulseStatus?.();
         if (botStatus?.status === "ready") {
           setImmediate(() =>
-            sendManualReceiptHelper(db, { student_id, academic_session, term, amount: amt, payment_method, reference_number, note })
+            sendManualReceiptHelper(db, { student_id, academic_session: writeSession, term: writeTerm, amount: amt, payment_method, reference_number, note: resolvedNote })
               .catch(err => console.error("[Manual Receipt] dispatch error:", err.message))
           );
         }
@@ -7131,16 +7306,16 @@ ipcMain.handle("fees:record-payment", async (event, { student_id, academic_sessi
           const { total_paid } = db.prepare(`
             SELECT COALESCE(SUM(amount), 0) AS total_paid FROM fee_transactions
             WHERE student_id = ? AND academic_session = ? AND term = ?
-          `).get(student_id, academic_session, term) || { total_paid: 0 };
+          `).get(student_id, writeSession, writeTerm) || { total_paid: 0 };
           const existing = db.prepare(`
             SELECT COALESCE(total_billed, 0) AS total_billed FROM student_fees
             WHERE student_id = ? AND academic_session = ? AND term = ?
-          `).get(student_id, academic_session, term) || { total_billed: 0 };
+          `).get(student_id, writeSession, writeTerm) || { total_billed: 0 };
           const isCleared = (existing.total_billed > 0 && total_paid >= existing.total_billed);
 
           const NEXUS_API = process.env.NEXUS_API_URL || "https://api.nexusos.com.ng";
           const NEXUS_API_SECRET = process.env.NEXUS_API_SECRET || "";
-          const termKey = `${term} ${academic_session}`;
+          const termKey = `${writeTerm} ${writeSession}`;
           await fetch(`${NEXUS_API}/api/schools/${slug}/results/fee-status`, {
             method: "PATCH",
             headers: {
@@ -7160,8 +7335,20 @@ ipcMain.handle("fees:record-payment", async (event, { student_id, academic_sessi
       }
     });
 
+    if (payTarget.redirected) {
+      return {
+        ok: true,
+        redirectedToActiveTerm: true,
+        entryType: payTarget.entryType,
+        activeSession: writeSession,
+        activeTerm: writeTerm,
+        appliesToSession: payTarget.appliesToSession,
+        appliesToTerm: payTarget.appliesToTerm,
+      };
+    }
     return { ok: true };
   } catch (err) {
+    if (termLock.isTermClosedError(err)) return termClosedIpcResponse(err);
     console.error("[Fees] record-payment error:", err);
     return { ok: false, error: err.message };
   }
@@ -7313,6 +7500,9 @@ ipcMain.handle("fees:apply-advance-credit", async (event, { student_id, academic
     const db = database.getDb();
     if (!student_id || !academic_session || !term) {
       return { ok: false, error: "student_id, academic_session, and term are required." };
+    }
+    if (termLock.isTermClosed(db, academic_session, term)) {
+      return termClosedIpcResponse(academic_session, term, `Cannot apply advance credit directly to closed term (${term} ${academic_session}). Apply it to the active open term instead.`);
     }
 
     const feeRow = db.prepare(`
@@ -7712,6 +7902,9 @@ ipcMain.handle("fees:upsert-prior-arrears", (_event, payload = {}) => {
     }
     const amt = Math.max(0, Math.round(Number(prior_arrears ?? amount ?? 0)));
     if (!Number.isFinite(amt) || amt < 0) return { ok: false, error: "Invalid prior arrears amount." };
+    if (termLock.isTermClosed(db, academic_session, term)) {
+      return termClosedIpcResponse(academic_session, term);
+    }
 
     let updated = null;
     db.transaction(() => {
@@ -7803,6 +7996,13 @@ ipcMain.handle('fees:reverse-transaction', (event, payload = {}) => {
     const tx = db.prepare('SELECT * FROM fee_transactions WHERE id = ?').get(transactionId);
     if (!tx) return { ok: false, error: 'Transaction not found.' };
     if (tx.amount < 0) return { ok: false, error: 'Cannot reverse an already-reversed entry.' };
+    if (termLock.isTermClosed(db, tx.academic_session, tx.term)) {
+      return termClosedIpcResponse(
+        tx.academic_session,
+        tx.term,
+        `Cannot reverse transaction #${transactionId} in closed term (${tx.term} ${tx.academic_session}).`
+      );
+    }
 
     db.transaction(() => {
       const reversalNote = `REVERSAL of #${transactionId}: ${reason || 'Admin correction'}`;
@@ -8234,6 +8434,9 @@ ipcMain.handle('fee-extras:toggle-selection', (event, { student_id, extra_id, ac
       academic_session = academic_session || termConfig?.academic_session;
       term = term || termConfig?.term;
     }
+    if (termLock.isTermClosed(db, academic_session, term)) {
+      return termClosedIpcResponse(academic_session, term);
+    }
 
     db.transaction(() => {
       if (select) {
@@ -8392,6 +8595,9 @@ ipcMain.handle('fee-extras:add-student-extra', (event, { student_id, extra_ids, 
       academic_session = academic_session || termConfig?.academic_session;
       term = term || termConfig?.term;
     }
+    if (termLock.isTermClosed(db, academic_session, term)) {
+      return termClosedIpcResponse(academic_session, term);
+    }
 
     const ids = Array.isArray(extra_ids) ? extra_ids : [extra_ids].filter(Boolean);
     if (ids.length === 0) return { ok: false, error: 'No extra_id provided.' };
@@ -8424,6 +8630,9 @@ ipcMain.handle('fee-extras:remove-student-extra', (event, { student_id, extra_id
       const termConfig = db.prepare('SELECT academic_session, term FROM school_term_config WHERE id = 1').get();
       academic_session = academic_session || termConfig?.academic_session;
       term = term || termConfig?.term;
+    }
+    if (termLock.isTermClosed(db, academic_session, term)) {
+      return termClosedIpcResponse(academic_session, term);
     }
 
     const extraRow = db.prepare('SELECT amount, item_name FROM fee_extras WHERE id = ?').get(extra_id);
@@ -8573,6 +8782,17 @@ ipcMain.handle("save-daily-attendance", async (event, { class_name, date, sessio
   if (!records || records.length === 0) return { ok: true };
 
   const db = database.getDb();
+  if (termLock.isTermClosed(db, session, term)) {
+    return termClosedIpcResponse(session, term);
+  }
+  const closedByDate = termLock.findClosedTermByDate(db, date);
+  if (closedByDate) {
+    return termClosedIpcResponse(
+      closedByDate.academic_session,
+      closedByDate.term,
+      `Date ${date} falls within closed term ${closedByDate.term} (${closedByDate.academic_session}).`
+    );
+  }
   const transaction = db.transaction(() => {
     // 1. Bulk Save daily records
     const deleteStmt = db.prepare("DELETE FROM daily_attendance WHERE student_id = ? AND date = ?");
@@ -9055,8 +9275,13 @@ ipcMain.handle("save-student-grades", (event, { student_id, grades, academic_ses
     const term = reqTerm || activeTermConfig.term || "First Term";
 
     ensureTermCalendarSchema(db);
-    const calRow = db.prepare("SELECT is_closed FROM term_calendars WHERE academic_session = ? AND term = ?").get(academic_session, term);
-    const isTermClosed = calRow && calRow.is_closed === 1;
+    if (termLock.isTermClosed(db, academic_session, term)) {
+      return termClosedIpcResponse(
+        academic_session,
+        term,
+        `Cannot save or add grades in closed term (${term} ${academic_session}).`
+      );
+    }
 
     // The student_records UNIQUE key includes `assessment`, so a plain ON CONFLICT
     // on (student_id, academic_session, term, subject) fails.  Instead, delete all
@@ -9095,15 +9320,7 @@ ipcMain.handle("save-student-grades", (event, { student_id, grades, academic_ses
 
         const bd = {};
         for (const [k, v] of Object.entries(rawBd)) {
-          const newVal = Math.round((Number(v) || 0) * 100) / 100;
-          if (isTermClosed) {
-            const exVal = existingBd[k];
-            const isRecorded = (typeof exVal === 'number') || (exVal !== undefined && exVal !== null && exVal !== "");
-            if (isRecorded && exVal !== newVal) {
-              throw new Error(`GRADE_IMMUTABLE: Cannot modify finalized component '${k}' for subject '${cleanSubj}' in closed term (${term} ${academic_session}).`);
-            }
-          }
-          bd[k] = newVal;
+          bd[k] = Math.round((Number(v) || 0) * 100) / 100;
         }
 
         // If no sub-components exist use the passed score directly (flat-score grade)
@@ -9144,6 +9361,9 @@ ipcMain.handle("save-student-grades", (event, { student_id, grades, academic_ses
 ipcMain.handle("save-attendance", (event, { student_id, session, term, total_days, days_attended }) => {
   try {
     const db = database.getDb();
+    if (termLock.isTermClosed(db, session, term)) {
+      return termClosedIpcResponse(session, term);
+    }
     db.prepare(`
       INSERT INTO student_attendance (student_id, academic_session, term, total_days, days_attended)
       VALUES (@student_id, @session, @term, @total_days, @days_attended)
@@ -9180,6 +9400,9 @@ ipcMain.handle("get-attendance", (event, { class_name, session, term }) => {
 ipcMain.handle("save-domain-scores", (event, { student_id, session, term, domains }) => {
   try {
     const db = database.getDb();
+    if (termLock.isTermClosed(db, session, term)) {
+      return termClosedIpcResponse(session, term);
+    }
     const upsert = db.prepare(`
       INSERT INTO student_domains (student_id, academic_session, term, domain_type, trait, grade)
       VALUES (@student_id, @session, @term, @domain_type, @trait, @grade)
@@ -9206,6 +9429,9 @@ ipcMain.handle("save-domain-scores", (event, { student_id, session, term, domain
 ipcMain.handle("save-teacher-remark", (event, { student_id, teacher_id, session, term, remark, principal_remark }) => {
   try {
     const db = database.getDb();
+    if (termLock.isTermClosed(db, session, term)) {
+      return termClosedIpcResponse(session, term);
+    }
     db.prepare(`
       INSERT INTO teacher_remarks (student_id, teacher_id, academic_session, term, remark, principal_remark)
       VALUES (
@@ -9232,6 +9458,13 @@ ipcMain.handle("save-teacher-remark", (event, { student_id, teacher_id, session,
 ipcMain.handle("save-bulk-remarks", (event, remarksArray) => {
   try {
     const db = database.getDb();
+    if (Array.isArray(remarksArray)) {
+      for (const r of remarksArray) {
+        if (r && termLock.isTermClosed(db, r.session, r.term)) {
+          return termClosedIpcResponse(r.session, r.term);
+        }
+      }
+    }
     const insert = db.prepare(`
       INSERT INTO teacher_remarks (student_id, teacher_id, academic_session, term, remark, principal_remark)
       VALUES (
@@ -11512,23 +11745,33 @@ function createWindow() {
       const receipt = db.prepare(`SELECT * FROM payment_receipts WHERE id=?`).get(receiptId);
       if (!receipt) return { ok: false, error: 'Receipt not found' };
       const reviewer = currentAdminSession?.username || 'Admin';
+      const payTarget = resolveOpenPaymentTarget(db, session, term);
+      const writeSession = payTarget.writeSession;
+      const writeTerm = payTarget.writeTerm;
+      const resolvedNote = payTarget.redirected
+        ? `${note ? note + ' ' : ''}[Arrears settlement for ${payTarget.appliesToTerm} ${payTarget.appliesToSession}]`
+        : (note || `Receipt #${receiptId}`);
 
       db.transaction(() => {
         db.prepare(`
           INSERT INTO fee_transactions
-            (student_id, academic_session, term, amount, payment_method, reference_number, recorded_by, note)
-          VALUES (?,?,?,?,?,?,?,?)
-        `).run(receipt.student_id, session, term, amount, method || 'transfer', reference || '', reviewer, note || `Receipt #${receiptId}`);
+            (student_id, academic_session, term, amount, payment_method, reference_number, recorded_by, note, entry_type, applies_to_session, applies_to_term)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        `).run(
+          receipt.student_id, writeSession, writeTerm, amount,
+          method || 'transfer', reference || '', reviewer, resolvedNote,
+          payTarget.entryType, payTarget.appliesToSession, payTarget.appliesToTerm
+        );
 
-        const paid = db.prepare(`SELECT COALESCE(SUM(amount),0) AS t FROM fee_transactions WHERE student_id=? AND academic_session=? AND term=?`).get(receipt.student_id, session, term).t;
-        const billed = db.prepare(`SELECT total_billed FROM student_fees WHERE student_id=? AND academic_session=? AND term=?`).get(receipt.student_id, session, term)?.total_billed || 0;
+        const paid = db.prepare(`SELECT COALESCE(SUM(amount),0) AS t FROM fee_transactions WHERE student_id=? AND academic_session=? AND term=?`).get(receipt.student_id, writeSession, writeTerm).t;
+        const billed = db.prepare(`SELECT total_billed FROM student_fees WHERE student_id=? AND academic_session=? AND term=?`).get(receipt.student_id, writeSession, writeTerm)?.total_billed || 0;
         const st = paid >= billed ? 'cleared' : paid > 0 ? 'partial' : 'unpaid';
         db.prepare(`
           INSERT INTO student_fees (student_id, academic_session, term, total_billed, total_paid, status, updated_at)
           VALUES (?,?,?,?,?,?,datetime('now'))
           ON CONFLICT(student_id, academic_session, term) DO UPDATE SET
             total_paid=excluded.total_paid, status=excluded.status, updated_at=excluded.updated_at
-        `).run(receipt.student_id, session, term, billed, paid, st);
+        `).run(receipt.student_id, writeSession, writeTerm, billed, paid, st);
 
         db.prepare(`UPDATE payment_receipts SET status='approved', reviewed_by=?, reviewed_at=datetime('now') WHERE id=?`).run(reviewer, receiptId);
       })();
@@ -11538,7 +11781,7 @@ function createWindow() {
         const stu = db.prepare(`SELECT name, parent_phone FROM students WHERE id=?`).get(receipt.student_id);
         if (stu?.parent_phone) {
           const fmt = (n) => `₦${Number(n||0).toLocaleString('en-NG')}`;
-          const msg = `✅ *Payment Verified — ${stu.name}*\n\nAmount: *${fmt(amount)}*\nReference: ${reference||'—'}\nTerm: ${term}\n\nYour fee record has been updated. Thank you! 🎓\n_Powered by Nexus School OS_`;
+          const msg = `✅ *Payment Verified — ${stu.name}*\n\nAmount: *${fmt(amount)}*\nReference: ${reference||'—'}\nTerm: ${writeTerm}\n\nYour fee record has been updated. Thank you! 🎓\n_Powered by Nexus School OS_`;
           db.prepare(`INSERT INTO pending_pulse_messages (phone,message,type,student_id) VALUES (?,?,'general',?)`).run(stu.parent_phone, msg, receipt.student_id);
         }
       }
@@ -11548,13 +11791,26 @@ function createWindow() {
         const ownerRow = db.prepare("SELECT value FROM app_settings WHERE key = 'school_phone'").get();
         if (ownerRow?.value) {
           const stu = db.prepare(`SELECT name, class_name FROM students WHERE id=?`).get(receipt.student_id);
-          const ownerMsg = `💳 *Manual Receipt Approved*\nStudent: ${stu?.name || 'Student'} (${stu?.class_name || '—'})\nAmount: ₦${Number(amount||0).toLocaleString('en-NG')}\nRef: ${reference || 'Receipt #' + receiptId}\nTerm: ${term} (${session})\nApproved by: ${reviewer}\n_Nexus School OS_`;
+          const ownerMsg = `💳 *Manual Receipt Approved*\nStudent: ${stu?.name || 'Student'} (${stu?.class_name || '—'})\nAmount: ₦${Number(amount||0).toLocaleString('en-NG')}\nRef: ${reference || 'Receipt #' + receiptId}\nTerm: ${writeTerm} (${writeSession})${payTarget.redirected ? ` [Arrears for ${payTarget.appliesToTerm} ${payTarget.appliesToSession}]` : ''}\nApproved by: ${reviewer}\n_Nexus School OS_`;
           db.prepare(`INSERT INTO pending_pulse_messages (phone,message,type) VALUES (?,?,'general')`).run(ownerRow.value, ownerMsg);
         }
       } catch (_) {}
-      if (currentAdminSession) db.prepare(`INSERT INTO audit_logs (admin_id,action,target,details) VALUES (?,'APPROVE_RECEIPT','payment_receipts',?)`).run(currentAdminSession.id, `Receipt #${receiptId}, ₦${amount}`);
-      return { ok: true };
-    } catch (err) { return { ok: false, error: err.message }; }
+      if (currentAdminSession) db.prepare(`INSERT INTO audit_logs (admin_id,action,target,details) VALUES (?,'APPROVE_RECEIPT','payment_receipts',?)`).run(currentAdminSession.id, `Receipt #${receiptId}, ₦${amount}${payTarget.redirected ? ` (redirected from ${payTarget.appliesToTerm} ${payTarget.appliesToSession} to ${writeTerm} ${writeSession})` : ''}`);
+      return payTarget.redirected
+        ? {
+            ok: true,
+            redirectedToActiveTerm: true,
+            entryType: payTarget.entryType,
+            activeSession: writeSession,
+            activeTerm: writeTerm,
+            appliesToSession: payTarget.appliesToSession,
+            appliesToTerm: payTarget.appliesToTerm,
+          }
+        : { ok: true };
+    } catch (err) {
+      if (termLock.isTermClosedError(err)) return termClosedIpcResponse(err);
+      return { ok: false, error: err.message };
+    }
   });
 
   ipcMain.handle('receipts:reject', (event, { receiptId, reason }) => {

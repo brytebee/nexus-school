@@ -477,6 +477,7 @@ const nexusAPI = {
         backfillTerm:        (data) => ipcRenderer.invoke('archive:backfill-term', data),
         getPurgeEligibility: (data) => ipcRenderer.invoke('archive:get-purge-eligibility', data),
         listTermCalendars:   ()     => ipcRenderer.invoke('archive:list-term-calendars'),
+        isTermClosed:        (data) => ipcRenderer.invoke('archive:is-term-closed', data),
     },
 };
 
