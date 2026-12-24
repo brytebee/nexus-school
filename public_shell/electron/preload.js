@@ -479,6 +479,18 @@ const nexusAPI = {
         listTermCalendars:   ()     => ipcRenderer.invoke('archive:list-term-calendars'),
         isTermClosed:        (data) => ipcRenderer.invoke('archive:is-term-closed', data),
     },
+
+    // ── Phase 4: Historical Analytics & Longitudinal Queries ──────────
+    analytics: {
+        listSessionsTerms:     ()       => ipcRenderer.invoke('analytics:list-sessions-terms'),
+        getOverview:           (params) => ipcRenderer.invoke('analytics:get-overview', params),
+        searchStudents:        (params) => ipcRenderer.invoke('analytics:search-students', params),
+        getStudentHistory:     (params) => ipcRenderer.invoke('analytics:get-student-history', params),
+        getStudentSubjectZoom: (params) => ipcRenderer.invoke('analytics:get-student-subject-zoom', params),
+        searchTeachers:        (params) => ipcRenderer.invoke('analytics:search-teachers', params),
+        getTeacherHistory:     (params) => ipcRenderer.invoke('analytics:get-teacher-history', params),
+        getClassCohort:        (params) => ipcRenderer.invoke('analytics:get-class-cohort', params),
+    },
 };
 
 

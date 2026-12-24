@@ -37,6 +37,10 @@ const termLock = require("@nexus/engine").termLock || (() => {
   try { return require("../../private_engine/src/termLock"); }
   catch (_) { return require("@nexus/engine/src/termLock"); }
 })();
+const analyticsEngine = require("@nexus/engine").analyticsEngine || (() => {
+  try { return require("../../private_engine/src/analyticsEngine"); }
+  catch (_) { return require("@nexus/engine/src/analyticsEngine"); }
+})();
 
 function termClosedIpcResponse(errOrSession, term, detail) {
   const err = errOrSession instanceof Error
@@ -6610,6 +6614,115 @@ ipcMain.handle("archive:is-term-closed", (_event, { academic_session, session, t
     };
   } catch (err) {
     return { ok: false, error: err.message, isClosed: false };
+  }
+});
+
+// ── Phase 4: Historical Analytics & Longitudinal Query IPC Handlers ──────────
+// Zero tier gating — open to all schools with a valid license.
+
+ipcMain.handle("analytics:list-sessions-terms", () => {
+  try {
+    const db = database.getDb();
+    ensureTermCalendarSchema(db);
+    return analyticsEngine.listSessionsAndTerms(db);
+  } catch (err) {
+    return { ok: false, error: err.message, sessions: [], allTerms: [] };
+  }
+});
+
+ipcMain.handle("analytics:get-overview", (_event, params = {}) => {
+  try {
+    const db = database.getDb();
+    ensureTermCalendarSchema(db);
+    return analyticsEngine.getOverviewDashboard(db, {
+      session: params.session || params.academic_session || undefined,
+      term: params.term || undefined,
+    });
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle("analytics:search-students", (_event, params = {}) => {
+  try {
+    const db = database.getDb();
+    return {
+      ok: true,
+      students: analyticsEngine.searchStudents(db, params.query || params.q || '', {
+        includeExited: params.includeExited !== false,
+        limit: params.limit || 50,
+      }),
+    };
+  } catch (err) {
+    return { ok: false, error: err.message, students: [] };
+  }
+});
+
+ipcMain.handle("analytics:get-student-history", (_event, params = {}) => {
+  try {
+    const db = database.getDb();
+    ensureTermCalendarSchema(db);
+    const studentId = typeof params === 'string' ? params : (params.studentId || params.student_id || params.id);
+    return analyticsEngine.getStudentLongitudinalHistory(db, studentId);
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle("analytics:get-student-subject-zoom", (_event, params = {}) => {
+  try {
+    const db = database.getDb();
+    ensureTermCalendarSchema(db);
+    return analyticsEngine.getStudentSubjectZoom(
+      db,
+      params.studentId || params.student_id || params.id,
+      params.subject
+    );
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle("analytics:search-teachers", (_event, params = {}) => {
+  try {
+    const db = database.getDb();
+    return {
+      ok: true,
+      teachers: analyticsEngine.searchTeachers(db, params.query || params.q || '', {
+        includeExited: params.includeExited !== false,
+        limit: params.limit || 50,
+      }),
+    };
+  } catch (err) {
+    return { ok: false, error: err.message, teachers: [] };
+  }
+});
+
+ipcMain.handle("analytics:get-teacher-history", (_event, params = {}) => {
+  try {
+    const db = database.getDb();
+    ensureTermCalendarSchema(db);
+    const teacherQuery = typeof params === 'string'
+      ? params
+      : (params.teacherId || params.teacher_id || params.query || params.q || '');
+    return analyticsEngine.getTeacherCareerHistory(db, teacherQuery);
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle("analytics:get-class-cohort", (_event, params = {}) => {
+  try {
+    const db = database.getDb();
+    ensureTermCalendarSchema(db);
+    return analyticsEngine.getHistoricalClassCohort(db, {
+      session: params.session || params.academic_session || undefined,
+      term: params.term || undefined,
+      className: params.className || params.class_name || undefined,
+      classArm: params.classArm || params.class_arm || '',
+    });
+  } catch (err) {
+    return { ok: false, error: err.message };
   }
 });
 
