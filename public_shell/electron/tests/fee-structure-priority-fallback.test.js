@@ -250,8 +250,8 @@ describe('fee_structures priority fallback (SQLite integration)', () => {
       expect(repliedText.match(/Tuition: ₦30,000/g)).toHaveLength(1);
 
       // Billed & estimated amounts remain accurate
-      expect(repliedText).toContain('Billed : ₦32,000');
-      expect(repliedText).toContain('Billed : ₦41,000');
+      expect(repliedText).toMatch(/Billed\s*:\s*₦32,000/);
+      expect(repliedText).toMatch(/Billed\s*:\s*₦41,000/);
       expect(repliedText).not.toContain('₦98,000');
       expect(repliedText).not.toContain('₦82,000');
     });

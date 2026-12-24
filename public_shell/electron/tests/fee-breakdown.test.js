@@ -9,14 +9,15 @@ describe('WhatsApp Fee Breakdown (Sprint 1)', () => {
       prepare: (sql) => {
         const cleanSql = sql.trim().replace(/\s+/g, ' ');
         
-        if (cleanSql.includes('SELECT total_billed, total_paid FROM student_fees')) {
+        if (cleanSql.includes('COALESCE(prior_arrears, 0) AS prior_arrears')) {
           return {
-            get: (studentId, session, term) => {
-              if (studentId === 'STU-01') return { total_billed: 85000, total_paid: 10000 };
-              if (studentId === 'STU-02') return { total_billed: 85000, total_paid: 85000 };
-              if (studentId === 'STU-03') return { total_billed: 120000, total_paid: 0 };
+            get: (studentId) => {
+              if (studentId === 'STU-01') return { total_billed: 85000, term_billed: 85000, prior_arrears: 0, total_paid: 10000 };
+              if (studentId === 'STU-02') return { total_billed: 85000, term_billed: 85000, prior_arrears: 0, total_paid: 85000 };
+              if (studentId === 'STU-03') return { total_billed: 120000, term_billed: 120000, prior_arrears: 0, total_paid: 0 };
               return null;
-            }
+            },
+            all: () => [],
           };
         }
         
@@ -94,12 +95,13 @@ describe('WhatsApp Fee Breakdown (Sprint 1)', () => {
     const mockDb = {
       prepare: (sql) => {
         const cleanSql = sql.trim().replace(/\s+/g, ' ');
-        if (cleanSql.includes('SELECT total_billed, total_paid FROM student_fees')) {
+        if (cleanSql.includes('COALESCE(prior_arrears, 0) AS prior_arrears')) {
           return {
             get: (studentId) => {
-              if (studentId === 'STU-99') return { total_billed: 50000, total_paid: 10000 };
+              if (studentId === 'STU-99') return { total_billed: 50000, term_billed: 50000, prior_arrears: 0, total_paid: 10000 };
               return null;
-            }
+            },
+            all: () => [],
           };
         }
         if (cleanSql.includes('SELECT item_name, amount FROM fee_structures')) {
@@ -137,7 +139,7 @@ describe('WhatsApp Fee Breakdown (Sprint 1)', () => {
 
     expect(repliedText).not.toContain('📋 *Fee Breakdown*:');
     expect(repliedText).toContain('Only Child');
-    expect(repliedText).toContain('Billed : ₦50,000');
+    expect(repliedText).toMatch(/Billed\s*:\s*₦50,000/);
     expect(repliedText).toContain('Balance: ₦40,000');
   });
 });
