@@ -1,3 +1,34 @@
+## What's New in v1.2.18
+
+This release delivers the **Analytics & Archive Hub, Closed-Term Immutability Engine, Single Canonical Active Period Sync (fixing First/Second Term drift), Website-Only Official Documents with Individual PINs & QR Verification, Unified Prior Arrears, and Full Tier-Gate Retirement**.
+
+### 📅 Canonical Active Period Sync (Eliminating Session/Term Drift)
+- **Single Source of Truth (`school_term_config`)**: Added `period_updated_at` and monotonic `period_version` columns to `school_term_config` (`private_engine/src/database.js` & `sync-worker.js`), fixing the default session from `2024/2025` to `2026/2027`.
+- **Unified Outbound Envelope**: Added `getCanonicalActivePeriod(db)` in `sync-worker.js` so `/api/sync/push`, `/api/sync/classes`, `/api/sync/staff`, and `/api/sync/financials` all push matching `academicSession`, `termName`/`term`, `calendarUpdatedAt`, and `periodVersion`.
+- **Immediate Post-Rollover Propagation**: `save-term-config` and both Mode A (term advance) and Mode B (session rollover) of `app:rollover-session` now bump period metadata and immediately push to both `nexus-api` and `school-website`.
+- **Term Calendar Sync**: Desktop staff sync now pushes open-term `term_calendars` dates (`term_start_date`, `term_end_date`, `next_resumption_date`, `school_days_open`) without overwriting immutable closed archives.
+
+### 📊 Analytics & Archive Hub + Dashboard Visuals
+- **Promoted Primary Hub (`AnalyticsDashboard.tsx`)**: Full 5-tab Analytics & Archive Hub (`Overview`, `Students`, `Teachers`, `Classes`, `Legacy Archives`) with zero tier or Coming-Soon gating.
+- **Dashboard Mini-Graphs**: Clickable **Analytics Pulse** sparkline cards on `Dashboard.tsx` deep-linking directly to `overview`, `classes`, and `students` sub-tabs.
+- **Longitudinal History & ACE/ILS PAC Support**: Subject Zoom dual-line trends (student vs class mean), decline alerts, ACE/ILS PAC subject chips, append-only mid-term teacher reassignment timelines, historical cohort rosters, frozen fee structures, and issued document history.
+
+### 🔒 Closed-Term Immutability, Soft-Exit Lifecycle & Purge Authority
+- **Atomic Snapshot Engine (`archiveEngine.js`)**: Captures enrollments, append-only teacher assignments, class snapshots, student metrics, fee structure snapshots, and SHA-256 `snapshot_hash` before flipping `is_closed = 1`.
+- **Defense-in-Depth Locking (`termLock.js`)**: SQLite `BEFORE INSERT/UPDATE/DELETE` triggers plus IPC and LAN HTTP `409` guards across grades, attendance, CBT, and closed-term fees (late payments redirect to active-term `arrears_settlement`).
+- **Soft-Exit & 150-Day Purge Rule**: School Super Admin purge restricted to `< 150 days` with zero terminal results/closed-term records; older/historical records remain soft-exit only (developer-only audited purge on cloud).
+- **Rollover Fixes**: Fixed `class` → `class_name`, `prevClass`, pre-close `newSession` validation, and `fee_pulse_logs.student_id` migration.
+
+### 📜 Website-Only Official Documents & WhatsApp Bot Redirect
+- **Desktop Readiness Card**: Students tab displays term coverage, missing dates, and fee clearance with `"Issue Transcript / Statement of Results / Certificate ↗"` buttons opening the school website `/documents` portal.
+- **WhatsApp Bot Option `*7.*`**: `pulse-bot.js` detects transcript, statement of results, certificate, testimonial, and transfer clearance requests and redirects parents exclusively to `<school-website>/documents?type=...&student=...`.
+
+### 💳 Unified Prior Arrears & Tier-Gate Retirement
+- **Prior Arrears Consolidation**: Unified prior-term debts into synced `prior_arrears`, included full per-term `student_fees` inside `term_fees`, added `StudentSearchPicker`, arrears tab, CSV coverage import, waterfall preview, and FIFO arrears notice in WhatsApp fee status.
+- **Zero Tier Gating**: Retired remaining `Silver` / `Gold` / `Diamond` / `Standalone` feature gates across IPC handlers, `main.js`, `pulse-bot.js`, `report-compiler.js`, and React views.
+
+---
+
 ## What's New in v1.2.17
 
 This release delivers **Persistent OS-UUID Hardware Fingerprinting, OTP-Verified Connect Cloud Device Re-Binding, Main-Account Fee Bucket Allocation Tracking (Tuition / PTF Levy / PACs), Multi-Subaccount Expansion, Result Studio Upload Retries, and Greencode Infrastructure Limited Legal Alignment**.

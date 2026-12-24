@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.2.18] - 2026-12-24
+
+### Added
+- **Analytics & Archive Hub**: Promoted from Coming Soon into primary navigation (`Overview`, `Students`, `Teachers`, `Classes`, `Legacy Archives`) with clickable **Analytics Pulse** mini-graphs on `Dashboard`, Subject Zoom dual-line trends, ACE/ILS PAC chips, append-only teacher reassignment timelines, and issued document history.
+- **Closed-Term Immutability & Archive Engine**: Added `term_calendars`, soft-exit lifecycles (`students`/`teachers`), 150-day / zero-results purge guards, atomic SHA-256 `closeAndArchiveTerm()`, SQLite immutability triggers, `termLock` IPC/LAN `409` guards, and non-mutating `arrears_settlement` payment redirects.
+- **Website-Only Official Documents Redirect**: Added Document Readiness card in Desktop Student Analytics and WhatsApp bot menu option `*7.*` redirecting Transcript, Statement of Results, and Certificate requests to the school website `/documents` portal.
+- **Unified Prior Arrears & Term Calendar Sync**: Consolidated prior-term debts into synced `prior_arrears` + per-term `term_fees`, added `StudentSearchPicker` & waterfall preview, aligned receipt templates to net school credit, and synced open-term `term_calendars` dates.
+
+### Fixed
+- **Canonical Active Period Sync (Split-Brain Fix)**: Added `period_updated_at` and monotonic `period_version` to `school_term_config` (`2026/2027` default), unified all outbound sync payloads via `getCanonicalActivePeriod(db)`, and triggered immediate cloud/website pushes after `save-term-config` and `app:rollover-session`.
+- **Rollover Bugs & Schema Fixes**: Fixed `class` → `class_name`, `prevClass`, pre-close `newSession` validation, and `fee_pulse_logs.student_id` type migration.
+
+### Changed
+- **Full Tier-Gate Retirement**: Removed remaining `Silver`/`Gold`/`Diamond`/`Standalone` feature gates across IPC, `main.js`, `pulse-bot.js`, `report-compiler.js`, and React views.
+
+---
+
 ## [1.2.07] - 2026-11-24
 
 ### Added
