@@ -1,5 +1,24 @@
 const { ipcMain } = require('electron');
 const { normalizePhone } = require('./phone-utils');
+const termLock = require('@nexus/engine').termLock || (() => {
+    try { return require('../../private_engine/src/termLock'); }
+    catch (_) { return require('@nexus/engine/src/termLock'); }
+})();
+
+function assertExamTermOpen(db, examId) {
+    const exam = db.prepare("SELECT academic_session, term FROM cbt_exams WHERE id = ?").get(examId);
+    if (exam) termLock.assertTermOpen(db, exam.academic_session, exam.term);
+}
+
+function assertBatchTermOpen(db, batchId) {
+    const row = db.prepare(`
+        SELECT e.academic_session, e.term
+        FROM cbt_batches b
+        JOIN cbt_exams e ON e.id = b.exam_id
+        WHERE b.id = ?
+    `).get(batchId);
+    if (row) termLock.assertTermOpen(db, row.academic_session, row.term);
+}
 
 // ── Local helpers (mirrors server.js equivalents) ──────────────────────────
 function generateCbtToken(length = 8) {
@@ -244,7 +263,12 @@ module.exports = function registerCBTHandlers(database) {
             ? (enable_proctoring ? 1 : 0)
             : (security_profile?.proctoring ? 1 : 0);
 
-        const stmt = database.getDb().prepare(`
+        const db = database.getDb();
+        if (termLock.isTermClosed(db, academic_session, term)) {
+            return { success: false, ok: false, code: termLock.TERM_CLOSED_ERROR_CODE, error: termLock.createTermClosedError(academic_session, term).message };
+        }
+
+        const stmt = db.prepare(`
             INSERT INTO cbt_exams (
                 title, bank_id, class_name, academic_session, term, question_count, duration_minutes, 
                 status, pass_mark_percentage, shuffle_questions, shuffle_options, exam_type, is_promotional,
@@ -282,18 +306,24 @@ module.exports = function registerCBTHandlers(database) {
     });
 
     ipcMain.handle("cbt:create-batch", (event, { exam_id, name, exam_date, start_time, end_time }) => {
-        const stmt = database.getDb().prepare("INSERT INTO cbt_batches (exam_id, name, exam_date, start_time, end_time, status) VALUES (?, ?, ?, ?, ?, 'pending')");
+        const db = database.getDb();
+        assertExamTermOpen(db, exam_id);
+        const stmt = db.prepare("INSERT INTO cbt_batches (exam_id, name, exam_date, start_time, end_time, status) VALUES (?, ?, ?, ?, ?, 'pending')");
         const info = stmt.run(exam_id, name, exam_date, start_time, end_time);
         return { success: true, id: info.lastInsertRowid };
     });
 
     ipcMain.handle("cbt:update-batch-status", (event, { batch_id, status }) => {
-        database.getDb().prepare("UPDATE cbt_batches SET status = ? WHERE id = ?").run(status, batch_id);
+        const db = database.getDb();
+        assertBatchTermOpen(db, batch_id);
+        db.prepare("UPDATE cbt_batches SET status = ? WHERE id = ?").run(status, batch_id);
         return { success: true };
     });
 
     ipcMain.handle("cbt:activate-all-batches", (event, exam_id) => {
-        const result = database.getDb().prepare("UPDATE cbt_batches SET status = 'active' WHERE exam_id = ?").run(exam_id);
+        const db = database.getDb();
+        assertExamTermOpen(db, exam_id);
+        const result = db.prepare("UPDATE cbt_batches SET status = 'active' WHERE exam_id = ?").run(exam_id);
         return { success: true, count: result.changes };
     });
 
@@ -301,6 +331,7 @@ module.exports = function registerCBTHandlers(database) {
         const db = database.getDb();
         const exam = db.prepare('SELECT * FROM cbt_exams WHERE id = ?').get(exam_id);
         if (!exam) throw new Error('Exam not found');
+        termLock.assertTermOpen(db, exam.academic_session, exam.term);
 
         const pcCount = Number(overridePcCount) || Number(exam.pc_count) || 30;
         const durationMins = Number(duration_minutes) || Number(exam.duration_minutes) || 60;
@@ -498,6 +529,7 @@ module.exports = function registerCBTHandlers(database) {
 
     ipcMain.handle("cbt:generate-tokens", (event, { exam_id, batch_id, is_external, target_ids }) => {
         const db = database.getDb();
+        assertExamTermOpen(db, exam_id);
         const insertInternal = db.prepare("INSERT OR IGNORE INTO cbt_tokens (exam_id, student_id, batch_id, token, question_seed, status) VALUES (?, ?, ?, ?, ?, 'unused')");
         const insertExternal = db.prepare("INSERT OR IGNORE INTO cbt_tokens (exam_id, external_candidate_id, batch_id, token, question_seed, status) VALUES (?, ?, ?, ?, ?, 'unused')");
         
@@ -661,6 +693,7 @@ module.exports = function registerCBTHandlers(database) {
 
     ipcMain.handle("cbt:finalize-promotional-exam", (event, { exam_id, overrides }) => {
         const db = database.getDb();
+        assertExamTermOpen(db, exam_id);
         
         // Fetch Settings
         let hierarchyStr = db.prepare("SELECT value FROM system_settings WHERE key = 'class_hierarchy'").get()?.value || '[]';
@@ -752,6 +785,7 @@ module.exports = function registerCBTHandlers(database) {
 
     ipcMain.handle("cbt:delete-exam", (event, { exam_id }) => {
         const db = database.getDb();
+        assertExamTermOpen(db, exam_id);
         db.transaction(() => {
             db.prepare("DELETE FROM cbt_answers WHERE token_id IN (SELECT id FROM cbt_tokens WHERE exam_id = ?)").run(exam_id);
             db.prepare("DELETE FROM cbt_tokens WHERE exam_id = ?").run(exam_id);
@@ -772,6 +806,7 @@ module.exports = function registerCBTHandlers(database) {
         const db = database.getDb();
         const exam = db.prepare("SELECT * FROM cbt_exams WHERE id = ?").get(id);
         if (!exam) throw new Error("Exam not found");
+        termLock.assertTermOpen(db, exam.academic_session, exam.term);
 
         const targetClassesJson = target_classes !== undefined
             ? (Array.isArray(target_classes) ? JSON.stringify(target_classes) : String(target_classes))

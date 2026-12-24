@@ -1,6 +1,10 @@
 "use strict";
 
 const { database, gradingConfigResolver } = require("@nexus/engine");
+const termLock = require("@nexus/engine").termLock || (() => {
+  try { return require("../../private_engine/src/termLock"); }
+  catch (_) { return require("@nexus/engine/src/termLock"); }
+})();
 const { getMatchableDigits } = require("./phone-utils");
 const { normalizeAttendanceStatus } = require("./attendance-monitoring");
 const attendanceLib = require("./src/lib/attendance");
@@ -2005,6 +2009,24 @@ function reconcileStaffPullData(db, data) {
     persistCanonicalPortalSlug(db, data.slug);
   }
 
+  const skippedClosedTerm = {
+    grades: 0,
+    attendance: 0,
+    subjectAttendance: 0,
+    ilsGrades: 0,
+    domains: 0,
+    gradeDeletions: 0,
+    subjectDeletions: 0,
+  };
+  const logClosedSkip = (kind, ref, detail) => {
+    skippedClosedTerm[kind] = (skippedClosedTerm[kind] || 0) + 1;
+    console.warn(`[Sync Worker] Skipped closed-term ${kind} (${ref}): ${detail}`);
+    try {
+      db.prepare("INSERT INTO sync_warnings (device_id, teacher_id, student_id, mismatched_subject) VALUES (?, ?, ?, ?)")
+        .run('CLOUD_PULL', 'website', String(ref || 'unknown'), `${termLock.TERM_CLOSED_ERROR_CODE}:${kind}:${detail}`);
+    } catch (_) {}
+  };
+
     // ── 1. Reconcile student_records (grades with LWW & breakdown merging) ─
     const totalGradesAttempted = Array.isArray(data.grades) ? data.grades.length : 0;
     let totalGradesSucceeded = 0;
@@ -2052,6 +2074,11 @@ function reconcileStaffPullData(db, data) {
               const sess = g.academicSession || g.academic_session || null;
               const term = g.term || null;
               const incomingTime = g.updatedAt || g.updated_at || new Date().toISOString();
+
+              if (sess && term && termLock.isTermClosed(db, sess, term)) {
+                logClosedSkip('grades', sId, `${subj} (${term} ${sess})`);
+                continue;
+              }
 
               let breakdownStr = null;
               if (g.breakdown) {
@@ -2137,6 +2164,12 @@ function reconcileStaffPullData(db, data) {
         SET academic_session = '2026/2027'
         WHERE academic_session = '2025/2026'
           AND date >= '2026-08-01'
+          AND NOT EXISTS (
+            SELECT 1 FROM term_calendars tc
+            WHERE TRIM(tc.academic_session) = '2025/2026'
+              AND LOWER(TRIM(tc.term)) = LOWER(TRIM(daily_attendance.term))
+              AND tc.is_closed = 1
+          )
       `).run();
       if (normRes?.changes > 0) {
         console.log(`[Sync Worker] Normalized ${normRes.changes} local 2026 daily_attendance rows from 2025/2026 -> 2026/2027.`);
@@ -2213,6 +2246,10 @@ function reconcileStaffPullData(db, data) {
 
               const sess = String(a.academicSession || a.academic_session || termCfg.academic_session || '2026/2027').trim();
               const trm = String(a.term || termCfg.term || 'First Term').trim();
+              if (termLock.isTermClosed(db, sess, trm) || termLock.findClosedTermByDate(db, a.date)) {
+                logClosedSkip('attendance', sid, `${a.date} (${trm} ${sess})`);
+                continue;
+              }
               const normStatus = normalizeAttendanceStatus(a.status, 'Absent');
               const rawAttCls = (a.className || a.class_name || '').trim();
               const rawAttArm = (a.classArm || a.class_arm || '').trim();
@@ -2305,11 +2342,13 @@ function reconcileStaffPullData(db, data) {
         const termCfg = db.prepare('SELECT academic_session, term FROM school_term_config WHERE id = 1').get() || {};
         const checkSub = db.prepare(`SELECT status FROM subject_attendance WHERE student_id = ? AND subject_name = ? AND date = ?`);
         const upsertSub = db.prepare(`
-          INSERT INTO subject_attendance (student_id, subject_name, class_name, date, status, marked_by)
-          VALUES (?, ?, ?, ?, ?, ?)
+          INSERT INTO subject_attendance (student_id, subject_name, class_name, date, status, marked_by, academic_session, term)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(student_id, subject_name, date) DO UPDATE SET
             status = excluded.status,
-            marked_by = COALESCE(excluded.marked_by, marked_by)
+            marked_by = COALESCE(excluded.marked_by, marked_by),
+            academic_session = COALESCE(excluded.academic_session, academic_session),
+            term = COALESCE(excluded.term, term)
         `);
         const insertAgg = db.prepare(`
           INSERT INTO subject_attendance_agg (student_id, subject_name, academic_session, term, total_classes, classes_attended)
@@ -2335,9 +2374,13 @@ function reconcileStaffPullData(db, data) {
               const safeStatus = (lowStatus === 'present' || lowStatus === 'late' || lowStatus === 'absent') ? lowStatus : 'absent';
               const sess = sa.academicSession || sa.academic_session || termCfg.academic_session || '2026/2027';
               const trm = sa.term || termCfg.term || 'First Term';
+              if (termLock.isTermClosed(db, sess, trm) || termLock.findClosedTermByDate(db, dt)) {
+                logClosedSkip('subjectAttendance', sid, `${subj} ${dt} (${trm} ${sess})`);
+                continue;
+              }
 
               const prev = checkSub.get(sid, subj, dt);
-              upsertSub.run(sid, subj, cls, dt, safeStatus, sa.markedBy || sa.marked_by || sa.teacherId || null);
+              upsertSub.run(sid, subj, cls, dt, safeStatus, sa.markedBy || sa.marked_by || sa.teacherId || null, sess, trm);
 
               const newAtt = (safeStatus === 'present' || safeStatus === 'late') ? 1 : 0;
               if (!prev) {
@@ -2389,6 +2432,10 @@ function reconcileStaffPullData(db, data) {
               const term = r.term || null;
               const packNum = r.packNumber || r.pack_number;
               const teacherId = r.teacherId || r.teacher_id || null;
+              if (sess && term && termLock.isTermClosed(db, sess, term)) {
+                logClosedSkip('ilsGrades', stuId, `${r.subject} PAC ${packNum} (${term} ${sess})`);
+                continue;
+              }
               const prevIls = selectIlsExisting ? selectIlsExisting.get(stuId, sess, term, r.subject, packNum) : null;
               const shouldLogIls = !prevIls || !prevIls.created_at || incomingTime >= prevIls.created_at;
               // SQLite better-sqlite3 rejects JS booleans; coerce Postgres boolean to 1/0.
@@ -2677,10 +2724,16 @@ function reconcileStaffPullData(db, data) {
             const trait = d.trait;
             const grade = d.grade;
             if (!sid || !trait || !grade) continue;
+            const dSess = String(d.academic_session || d.academicSession || '2026/2027').trim();
+            const dTerm = String(d.term || 'First Term').trim();
+            if (termLock.isTermClosed(db, dSess, dTerm)) {
+              logClosedSkip('domains', sid, `${trait} (${dTerm} ${dSess})`);
+              continue;
+            }
             upsertDomain.run(
               String(sid).trim(),
-              String(d.academic_session || d.academicSession || '2026/2027').trim(),
-              String(d.term || 'First Term').trim(),
+              dSess,
+              dTerm,
               String(d.domain_type || d.domainType || 'affective').toLowerCase().trim(),
               String(trait).trim(),
               String(grade).trim()
@@ -2818,6 +2871,10 @@ function reconcileStaffPullData(db, data) {
             if (!gd?.studentId || !gd?.subject || !gd?.assessment || Number.isNaN(deletedAtMs)) continue;
             const sess = String(gd.academicSession || '2026/2027').trim();
             const trm = String(gd.term || 'First Term').trim();
+            if (termLock.isTermClosed(db, sess, trm)) {
+              logClosedSkip('gradeDeletions', gd.studentId, `${gd.subject} ${gd.assessment} (${trm} ${sess})`);
+              continue;
+            }
             const row = selStd.get(gd.studentId, gd.subject, gd.assessment, sess, trm);
             if (row && isRecordAtOrBeforeTombstone(row.timestamp, deletedAtMs)) {
               delStd.run(gd.studentId, gd.subject, gd.assessment, sess, trm);
@@ -2881,6 +2938,10 @@ function reconcileStaffPullData(db, data) {
               if (filterTerm !== '*' && String(row.term || '').trim().toLowerCase() !== filterTerm.toLowerCase()) continue;
               if (!matchesTombstoneClassFilter(row.class_name, row.class_arm, classNames, classPrefixes)) continue;
               if (!isRecordAtOrBeforeTombstone(row.timestamp, deletedAtMs)) continue;
+              if (termLock.isTermClosed(db, row.academic_session, row.term)) {
+                logClosedSkip('subjectDeletions', row.student_id, `${subj} (${row.term} ${row.academic_session})`);
+                continue;
+              }
               delStdByRowId.run(row.row_id);
               subjRecordsDeleted++;
             }
@@ -2890,6 +2951,10 @@ function reconcileStaffPullData(db, data) {
               if (filterTerm !== '*' && String(row.term || '').trim().toLowerCase() !== filterTerm.toLowerCase()) continue;
               if (!matchesTombstoneClassFilter(row.class_name, row.class_arm, classNames, classPrefixes)) continue;
               if (!isRecordAtOrBeforeTombstone(row.created_at, deletedAtMs)) continue;
+              if (termLock.isTermClosed(db, row.academic_session, row.term)) {
+                logClosedSkip('subjectDeletions', row.student_id, `${subj} ILS (${row.term} ${row.academic_session})`);
+                continue;
+              }
               delIlsById.run(row.id);
               subjRecordsDeleted++;
             }
@@ -2913,8 +2978,12 @@ function reconcileStaffPullData(db, data) {
     }
 
     // ── 6. Update pull watermark ───────────────────────────────────────────
-    const allGradesFailed = totalGradesAttempted > 0 && totalGradesSucceeded === 0;
-    const allIlsFailed = totalIlsAttempted > 0 && totalIlsSucceeded === 0;
+    const skippedClosedTermCount = Object.values(skippedClosedTerm).reduce((s, n) => s + n, 0);
+    if (skippedClosedTermCount > 0) {
+      console.warn(`[Sync Worker] Completed pull with ${skippedClosedTermCount} closed-term item(s) skipped:`, skippedClosedTerm);
+    }
+    const allGradesFailed = totalGradesAttempted > 0 && totalGradesSucceeded === 0 && skippedClosedTerm.grades === 0;
+    const allIlsFailed = totalIlsAttempted > 0 && totalIlsSucceeded === 0 && skippedClosedTerm.ilsGrades === 0;
     if (data.serverTime && !allGradesFailed && !allIlsFailed) {
       try {
         db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('last_cloud_grades_pull_at', ?)").run(data.serverTime);
