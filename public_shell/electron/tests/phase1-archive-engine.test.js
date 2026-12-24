@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-const { database } = require('@nexus/engine');
-const archiveEngine = require('../../../private_engine/src/archiveEngine');
+const { database, archiveEngine } = require('@nexus/engine');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 

@@ -1,7 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-const { database } = require('@nexus/engine');
-const archiveEngine = require('../../../private_engine/src/archiveEngine');
-const analyticsEngine = require('../../../private_engine/src/analyticsEngine');
+const { database, archiveEngine, analyticsEngine } = require('@nexus/engine');
 
 function seedMultiTermSchool() {
   if (typeof database.close === 'function') database.close();

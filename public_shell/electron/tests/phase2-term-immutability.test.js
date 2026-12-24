@@ -1,7 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-const { database } = require('@nexus/engine');
-const archiveEngine = require('../../../private_engine/src/archiveEngine');
-const termLock = require('../../../private_engine/src/termLock');
+const { database, archiveEngine, termLock } = require('@nexus/engine');
 const { reconcileStaffPullData } = require('../sync-worker');
 
 function freshDb() {
