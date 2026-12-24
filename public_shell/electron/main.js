@@ -6898,15 +6898,18 @@ ipcMain.handle("save-term-config", (event, config) => {
 
     // Ensure new column exists for DBs that haven't restarted since migration was added
     try { db.exec("ALTER TABLE school_term_config ADD COLUMN exclude_unregistered_from_totals INTEGER DEFAULT 0"); } catch (_) {}
+    try { db.exec("ALTER TABLE school_term_config ADD COLUMN period_updated_at TEXT DEFAULT NULL"); } catch (_) {}
+    try { db.exec("ALTER TABLE school_term_config ADD COLUMN period_version INTEGER NOT NULL DEFAULT 1"); } catch (_) {}
+    const nextPeriodUpdatedAt = new Date().toISOString();
     db.prepare(`
       INSERT INTO school_term_config
         (id, academic_session, term, resumption_date, term_start_date, term_end_date,
          grading_scale, show_position, show_domains, show_attendance, attendance_score_weight, template,
-         include_attendance_in_grades, exclude_unregistered_from_totals)
+         include_attendance_in_grades, exclude_unregistered_from_totals, period_updated_at, period_version)
       VALUES
         (1, @academic_session, @term, @resumption_date, @term_start_date, @term_end_date,
          @grading_scale, @show_position, @show_domains, @show_attendance, @attendance_score_weight, @template,
-         @include_attendance_in_grades, @exclude_unregistered_from_totals)
+         @include_attendance_in_grades, @exclude_unregistered_from_totals, @period_updated_at, 1)
       ON CONFLICT(id) DO UPDATE SET
         academic_session = excluded.academic_session,
         term             = excluded.term,
@@ -6920,7 +6923,9 @@ ipcMain.handle("save-term-config", (event, config) => {
         attendance_score_weight = excluded.attendance_score_weight,
         template         = excluded.template,
         include_attendance_in_grades = excluded.include_attendance_in_grades,
-        exclude_unregistered_from_totals = excluded.exclude_unregistered_from_totals
+        exclude_unregistered_from_totals = excluded.exclude_unregistered_from_totals,
+        period_updated_at = excluded.period_updated_at,
+        period_version   = COALESCE(school_term_config.period_version, 0) + 1
     `).run({
       academic_session: cleanSession,
       term:             cleanTerm,
@@ -6937,6 +6942,7 @@ ipcMain.handle("save-term-config", (event, config) => {
       template:      config.template || "clean_slate",
       include_attendance_in_grades: config.include_attendance_in_grades !== false && config.include_attendance_in_grades !== 0 ? 1 : 0,
       exclude_unregistered_from_totals: config.exclude_unregistered_from_totals ? 1 : 0,
+      period_updated_at: nextPeriodUpdatedAt,
     });
 
     // Unify session/term settings: also update system_settings keys to prevent divergence
@@ -6952,7 +6958,16 @@ ipcMain.handle("save-term-config", (event, config) => {
       console.warn('[save-term-config] Prior-term arrears consolidation skipped:', rollErr.message);
     }
 
-    return { ok: true };
+    // Non-blocking outbound propagation so nexus-api and school-website converge immediately
+    setImmediate(() => {
+      Promise.allSettled([
+        syncWorker.pushSchoolDelta(),
+        syncWorker.pushClassesToWebsite(),
+        syncWorker.pushStaffRosterToWebsite({ force: true }),
+      ]).catch(() => {});
+    });
+
+    return { ok: true, period_updated_at: nextPeriodUpdatedAt };
   } catch (err) {
     return { ok: false, error: err.message };
   }
@@ -13556,17 +13571,27 @@ if (app) {
         if (!isLastTerm) {
           // ── MODE A: Advance to next term within same session ─────────────────
           const nextTerm = termStructure.terms[termIdx + 1];
+          try { syncWorker.ensurePeriodSyncColumns(db); } catch (_) {}
+          const bumpedAt = new Date().toISOString();
           let archiveResult = null;
           db.transaction(() => {
             archiveResult = closeOutgoingTerm('term_advance');
             db.prepare(`
               UPDATE school_term_config
-              SET term=?, term_start_date=NULL, term_end_date=NULL, resumption_date=NULL
+              SET term=?, term_start_date=NULL, term_end_date=NULL, resumption_date=NULL,
+                  period_updated_at=?, period_version=COALESCE(period_version, 0)+1
               WHERE id=1
-            `).run(nextTerm);
+            `).run(nextTerm, bumpedAt);
             db.prepare("INSERT OR REPLACE INTO system_settings (key,value) VALUES ('current_term',?)").run(nextTerm);
           })();
-          return { ok: true, mode: 'term_advance', newTerm: nextTerm, periodLabel: termStructure.period_label, archive: archiveResult };
+          setImmediate(() => {
+            Promise.allSettled([
+              syncWorker.pushSchoolDelta(),
+              syncWorker.pushClassesToWebsite(),
+              syncWorker.pushStaffRosterToWebsite({ force: true }),
+            ]).catch(() => {});
+          });
+          return { ok: true, mode: 'term_advance', newTerm: nextTerm, periodLabel: termStructure.period_label, period_updated_at: bumpedAt, archive: archiveResult };
         }
 
         // ── MODE B: End of session — validate BEFORE closing outgoing term ───
@@ -13586,19 +13611,29 @@ if (app) {
           }
 
           const firstTerm = termStructure.terms[0];
+          const bumpedAt = new Date().toISOString();
+          try { syncWorker.ensurePeriodSyncColumns(db); } catch (_) {}
           db.prepare(`
             UPDATE school_term_config
-            SET academic_session=?, term=?, term_start_date=NULL, term_end_date=NULL, resumption_date=NULL
+            SET academic_session=?, term=?, term_start_date=NULL, term_end_date=NULL, resumption_date=NULL,
+                period_updated_at=?, period_version=COALESCE(period_version, 0)+1
             WHERE id=1
-          `).run(newSession.trim(), firstTerm);
+          `).run(newSession.trim(), firstTerm, bumpedAt);
           db.prepare("INSERT OR REPLACE INTO system_settings (key,value) VALUES ('current_academic_session',?)").run(newSession.trim());
           db.prepare("INSERT OR REPLACE INTO system_settings (key,value) VALUES ('current_term',?)").run(firstTerm);
 
-          return { promoted, graduated, archiveResult };
+          return { promoted, graduated, archiveResult, bumpedAt };
         });
 
-        const { promoted, graduated, archiveResult } = rolloverTx();
-        return { ok: true, mode: 'session_rollover', newSession: newSession.trim(), promoted, graduated, archive: archiveResult };
+        const { promoted, graduated, archiveResult, bumpedAt } = rolloverTx();
+        setImmediate(() => {
+          Promise.allSettled([
+            syncWorker.pushSchoolDelta(),
+            syncWorker.pushClassesToWebsite(),
+            syncWorker.pushStaffRosterToWebsite({ force: true }),
+          ]).catch(() => {});
+        });
+        return { ok: true, mode: 'session_rollover', newSession: newSession.trim(), promoted, graduated, period_updated_at: bumpedAt, archive: archiveResult };
       } catch (err) {
         return { ok: false, error: err.message };
       }

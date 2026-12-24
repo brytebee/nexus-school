@@ -78,8 +78,12 @@ describe('Canonical 2026/2027 default & desktop active period sync push', () => 
     const staffCall = calls.find((c) => c.url.endsWith('/api/sync/staff'));
     expect(classesCall?.body?.academicSession).toBe('2026/2027');
     expect(classesCall?.body?.termName).toBe('Second Term');
+    expect(classesCall?.body?.calendarUpdatedAt).toBeTruthy();
+    expect(classesCall?.body?.periodVersion).toBeGreaterThanOrEqual(1);
     expect(staffCall?.body?.academicSession).toBe('2026/2027');
     expect(staffCall?.body?.termName).toBe('Second Term');
+    expect(staffCall?.body?.calendarUpdatedAt).toBeTruthy();
+    expect(staffCall?.body?.periodVersion).toBeGreaterThanOrEqual(1);
   });
 
   it('records a sync_warnings entry instead of swallowing errors when a pulled grade fails constraint checks', () => {

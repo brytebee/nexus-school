@@ -143,6 +143,42 @@ function getSchoolWebsiteUrl(db) {
  * 1. Outbound Push: Gathers parent-facing data chunks from local SQLite
  * and pushes to nexus-api /api/sync/push
  */
+function ensurePeriodSyncColumns(db) {
+  try { db.exec("ALTER TABLE school_term_config ADD COLUMN period_updated_at TEXT DEFAULT NULL"); } catch (_) {}
+  try { db.exec("ALTER TABLE school_term_config ADD COLUMN period_version INTEGER NOT NULL DEFAULT 1"); } catch (_) {}
+}
+
+/**
+ * Single canonical active-period reader for all Desktop outbound sync payloads.
+ * Returns matching academic_session, term, period_updated_at (ISO), and monotonic period_version.
+ */
+function getCanonicalActivePeriod(db) {
+  ensurePeriodSyncColumns(db);
+  let row = null;
+  try {
+    row = db.prepare("SELECT * FROM school_term_config WHERE id = 1").get() || null;
+  } catch (_) {}
+  const academic_session = String(row?.academic_session || "2026/2027").trim() || "2026/2027";
+  const term = String(row?.term || "First Term").trim() || "First Term";
+  const period_version = Math.max(1, Number(row?.period_version || 1));
+  const period_updated_at =
+    row?.period_updated_at && String(row.period_updated_at).trim()
+      ? String(row.period_updated_at).trim()
+      : null;
+  return {
+    academic_session,
+    term,
+    period_updated_at,
+    period_version,
+    term_start_date: row?.term_start_date || "",
+    term_end_date: row?.term_end_date || "",
+    resumption_date: row?.resumption_date || "",
+    next_resumption_date: row?.next_resumption_date || row?.resumption_date || "",
+    school_days_open: Number(row?.school_days_open || 0),
+    raw: row || {},
+  };
+}
+
 async function pushSchoolDelta() {
   const db = database.getDb();
   const schoolId = getSchoolId(db);
@@ -178,10 +214,7 @@ async function pushSchoolDelta() {
     `);
   } catch (_) {}
 
-  const termConfig = db.prepare("SELECT * FROM school_term_config WHERE id = 1").get() || {
-    academic_session: "2026/2027",
-    term: "First Term"
-  };
+  const termConfig = getCanonicalActivePeriod(db);
 
   let departmentManagers = [];
   try {
@@ -609,7 +642,10 @@ async function pushSchoolDelta() {
         school_phone: schoolPhone,
         school_logo: schoolLogo,
         active_academic_session: termConfig.academic_session,
-        active_term: termConfig.term
+        active_term: termConfig.term,
+        period_updated_at: termConfig.period_updated_at || new Date().toISOString(),
+        period_version: termConfig.period_version,
+        calendarUpdatedAt: termConfig.period_updated_at || new Date().toISOString()
       }
     })
   });
@@ -687,6 +723,9 @@ async function pushSchoolDelta() {
           ...(portalSlug ? { slug: portalSlug, portal_slug: portalSlug } : {}),
           academicSession: termConfig.academic_session,
           term: termConfig.term,
+          termName: termConfig.term,
+          calendarUpdatedAt: termConfig.period_updated_at || new Date().toISOString(),
+          periodVersion: termConfig.period_version,
           totalAdjustments,
           onlinePaidTotal,
           manualPaidTotal,
@@ -1460,11 +1499,9 @@ async function pushClassesToWebsite() {
     } catch (_) {}
 
     let globalGradingConfig = null;
-    let activeTermConfig = { academic_session: "2026/2027", term: "First Term" };
+    const activeTermConfig = getCanonicalActivePeriod(db);
     try {
-      const tcRow = db.prepare("SELECT academic_session, term, grading_scale, attendance_score_weight, include_attendance_in_grades, show_attendance, show_position FROM school_term_config WHERE id = 1").get() || {};
-      if (tcRow.academic_session) activeTermConfig.academic_session = tcRow.academic_session;
-      if (tcRow.term) activeTermConfig.term = tcRow.term;
+      const tcRow = activeTermConfig.raw || {};
       if (gradingConfigResolver?.resolveSectionResultConfig) {
         const eff = gradingConfigResolver.resolveSectionResultConfig({
           className: '',
@@ -1520,6 +1557,8 @@ async function pushClassesToWebsite() {
         defaultAssessmentComponents: globalGradingConfig?.components || undefined,
         academicSession: activeTermConfig.academic_session,
         termName: activeTermConfig.term,
+        calendarUpdatedAt: activeTermConfig.period_updated_at || new Date().toISOString(),
+        periodVersion: activeTermConfig.period_version,
         source: "desktop_sync",
       }),
     });
@@ -1743,12 +1782,7 @@ async function pushStaffRosterToWebsite(options = {}) {
       if (scRow?.value) attendanceScope = String(scRow.value).trim();
     } catch (_) {}
 
-    let activeTermConfig = { academic_session: "2026/2027", term: "First Term" };
-    try {
-      const tcRow = db.prepare("SELECT academic_session, term FROM school_term_config WHERE id = 1").get();
-      if (tcRow?.academic_session) activeTermConfig.academic_session = tcRow.academic_session;
-      if (tcRow?.term) activeTermConfig.term = tcRow.term;
-    } catch (_) {}
+    const activeTermConfig = getCanonicalActivePeriod(db);
 
     const hasExplicitPurge = (Array.isArray(deletedStudentIds) && deletedStudentIds.length > 0) ||
       (Array.isArray(deletedTeacherIds) && deletedTeacherIds.length > 0);
@@ -1818,6 +1852,8 @@ async function pushStaffRosterToWebsite(options = {}) {
         ...(rosterWatermark ? { rosterWatermark } : {}),
         academicSession: activeTermConfig.academic_session,
         termName: activeTermConfig.term,
+        calendarUpdatedAt: activeTermConfig.period_updated_at || new Date().toISOString(),
+        periodVersion: activeTermConfig.period_version,
         termCalendars: termCalendarsPayload,
         fullTeacherRoster: true,
         emptyTeacherRoster: teachers.length === 0,
@@ -4278,6 +4314,8 @@ module.exports = {
   persistCanonicalPortalSlug,
   getSchoolId,
   registerReceiptSession,
+  ensurePeriodSyncColumns,
+  getCanonicalActivePeriod,
 };
 
 
