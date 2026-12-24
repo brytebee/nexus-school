@@ -1237,6 +1237,8 @@ async function sendFeeStatus(msg, session, matchable) {
     ? `💳 *School Fee Status: ${feePeriodTitle}*\n${DIV}\n\n`
     : `💳 *School Fee Status*\n${DIV}\n\n`;
   let totalSiblingBalance = 0;
+  let totalPriorRemaining = 0;
+  let totalTermRemaining = 0;
   const studentDetailsList = [];
 
   for (const student of students) {
@@ -1244,12 +1246,25 @@ async function sendFeeStatus(msg, session, matchable) {
     text += `👤 *${student.name}* (${studentClassNameWithArm})\n`;
 
     const fees = db.prepare(`
-      SELECT total_billed, total_paid
+      SELECT total_billed,
+             COALESCE(term_billed, 0) AS term_billed,
+             COALESCE(prior_arrears, 0) AS prior_arrears,
+             total_paid
       FROM   student_fees
       WHERE  student_id       = ?
         AND  academic_session = ?
         AND  term             = ?
     `).get(student.id, termConfig.academic_session, termConfig.term);
+
+    const priorTermRows = db.prepare(`
+      SELECT academic_session, term,
+             COALESCE(total_billed, 0) - COALESCE(total_paid, 0) AS fee_balance
+      FROM   student_fees
+      WHERE  student_id = ?
+        AND  (TRIM(academic_session) != TRIM(?) OR LOWER(TRIM(term)) != LOWER(TRIM(?)))
+        AND  (COALESCE(total_billed, 0) - COALESCE(total_paid, 0)) > 0
+      ORDER BY id ASC
+    `).all(student.id, termConfig.academic_session, termConfig.term);
 
     // Fetch fee breakdown — arm-specific candidate first, bare class only as fallback
     // so bare + arm fee_structures rows never double-count in WhatsApp breakdowns.
@@ -1288,29 +1303,48 @@ async function sendFeeStatus(msg, session, matchable) {
 
     // Compute balance — if no ledger row yet, estimate from fee_structures
     // so the parent still sees what they owe and gets payment options.
-    let totalBilled, totalPaid, balance, cleared;
-    if (fees && (fees.total_billed || fees.total_paid)) {
-      totalBilled = fees.total_billed || 0;
-      totalPaid   = fees.total_paid   || 0;
+    let totalBilled, termBilled, priorArrears, totalPaid, balance, cleared;
+    if (fees && (fees.total_billed || fees.total_paid || fees.prior_arrears)) {
+      priorArrears = Math.max(0, Number(fees.prior_arrears || 0));
+      totalBilled = Math.max(0, Number(fees.total_billed || 0));
+      termBilled = Number(fees.term_billed || 0) > 0
+        ? Number(fees.term_billed)
+        : Math.max(0, totalBilled - priorArrears);
+      if (totalBilled === 0 && (termBilled > 0 || priorArrears > 0)) {
+        totalBilled = termBilled + priorArrears;
+      }
+      totalPaid   = Math.max(0, Number(fees.total_paid || 0));
       balance     = totalBilled - totalPaid;
       cleared     = balance <= 0;
     } else {
       const estimatedTotal = breakdown.reduce((sum, item) => sum + (item.amount || 0), 0);
-      if (estimatedTotal <= 0) {
+      if (estimatedTotal <= 0 && (!priorTermRows || priorTermRows.length === 0)) {
         // Truly no data at all — nothing we can show
         text += `⚪ _No fee record for this term. Please contact the school office._\n\n`;
         continue;
       }
       // Ledger not yet initialised by the bursar — estimate from fee structures
+      priorArrears = 0;
       totalBilled = estimatedTotal;
+      termBilled  = estimatedTotal;
       totalPaid   = 0;
       balance     = estimatedTotal;
-      cleared     = false;
-      text += `⚠️ _Fee total estimated from current fee schedule (ledger not yet initialised)._\n`;
+      cleared     = estimatedTotal <= 0;
+      if (estimatedTotal > 0) {
+        text += `⚠️ _Fee total estimated from current fee schedule (ledger not yet initialised)._\n`;
+      }
     }
+
+    const priorPaid = Math.min(totalPaid, priorArrears);
+    const priorRemaining = Math.max(0, priorArrears - priorPaid);
+    const termPaid = Math.max(0, totalPaid - priorPaid);
+    const termRemaining = Math.max(0, Math.min(Math.max(0, balance), termBilled - termPaid));
 
     if (breakdown.length > 0) {
       text += `📋 *Fee Breakdown*:\n`;
+      if (priorArrears > 0) {
+        text += `   • Previous Debt (Arrears b/f): ${fmt(priorArrears)}\n`;
+      }
       for (const item of breakdown) {
         text += `   • ${item.item_name}: ${fmt(item.amount)}\n`;
       }
@@ -1318,11 +1352,31 @@ async function sendFeeStatus(msg, session, matchable) {
     }
 
     text += `${cleared ? '🟢' : '🔴'} *${cleared ? 'Fees Cleared ✅' : 'Outstanding Balance ⚠️'}*\n`;
-    text += `   Billed : ${fmt(totalBilled)}\n`;
-    text += `   Paid   : ${fmt(totalPaid)}\n`;
+    if (priorArrears > 0) {
+      if (priorRemaining === 0) {
+        text += `   Prev. Debt   : ${fmt(priorArrears)} _(Cleared ✅)_\n`;
+      } else if (priorPaid > 0) {
+        text += `   Prev. Debt   : *${fmt(priorRemaining)}* remaining _(${fmt(priorArrears)} b/f − ${fmt(priorPaid)} paid)_\n`;
+      } else {
+        text += `   Prev. Debt   : *${fmt(priorArrears)}* _(Arrears b/f)_\n`;
+      }
+      text += `   Current Term : ${fmt(termBilled)}\n`;
+      text += `   Total Billed : ${fmt(totalBilled)}\n`;
+    } else {
+      text += `   Billed       : ${fmt(totalBilled)}\n`;
+    }
+    text += `   Paid         : ${fmt(totalPaid)}\n`;
+
+    if (priorTermRows && priorTermRows.length > 0) {
+      for (const prev of priorTermRows) {
+        text += `   ⚠️ _Prior Term Balance (${prev.term}${prev.academic_session ? ` ${prev.academic_session}` : ''}): ${fmt(prev.fee_balance)}_\n`;
+      }
+    }
 
     if (!cleared && balance > 0) {
       totalSiblingBalance += balance;
+      totalPriorRemaining += priorRemaining;
+      totalTermRemaining += termRemaining;
       studentDetailsList.push({ id: student.id, name: student.name, balance });
       text += `   *Balance: ${fmt(balance)}*\n`;
     }
@@ -1363,7 +1417,15 @@ async function sendFeeStatus(msg, session, matchable) {
       activePlans.push(plan);
     }
 
-    text += `${DIV}\n💳 *Total Sibling Balance: ${fmt(totalSiblingBalance)}*\n\n`;
+    text += `${DIV}\n`;
+    if (totalPriorRemaining > 0) {
+      text += `⚠️ *Arrears Notice:* Balance includes *${fmt(totalPriorRemaining)}* in Previous Debt`;
+      if (totalTermRemaining > 0) {
+        text += ` + *${fmt(totalTermRemaining)}* in Current Term Fees`;
+      }
+      text += `.\n_Payments clear Previous Debt first before Current Term Fees._\n\n`;
+    }
+    text += `💳 *Total Sibling Balance: ${fmt(totalSiblingBalance)}*\n\n`;
     text += `💬 *Payment Options*\n\n`;
     text += `Reply *1* to *Pay in Full* (${fmt(totalSiblingBalance)})\n`;
     if (activePlans.length > 0) {
@@ -1377,6 +1439,7 @@ async function sendFeeStatus(msg, session, matchable) {
     session.paymentContext = {
       studentDetails: studentDetailsList,
       totalBalance: totalSiblingBalance,
+      totalPriorRemaining,
       activePlans: activePlans
     };
     session.state = STATE.AWAITING_ONLINE_OPTION;
@@ -2089,7 +2152,13 @@ async function handleMessage(msg) {
 
       session.state = STATE.AWAITING_CUSTOM_AMOUNT;
       setSession(matchable, session);
-      await msg.reply(`💳 *Custom Payment Amount*\n\nEnter the amount you wish to pay in Naira (e.g. *15000*):\n\n_Reply 0 to return to main menu_`);
+      const priorRem = Number(session.paymentContext?.totalPriorRemaining || 0);
+      await msg.reply(
+        `💳 *Custom Payment Amount*\n\n` +
+        `Outstanding Balance: *₦${Number(session.paymentContext?.totalBalance || 0).toLocaleString('en-NG')}*\n` +
+        (priorRem > 0 ? `⚠️ _Includes ₦${priorRem.toLocaleString('en-NG')} Previous Debt (settled first)._\n\n` : `\n`) +
+        `Enter the amount you wish to pay in Naira (e.g. *15000*):\n\n_Reply 0 to return to main menu_`
+      );
       return;
     }
 
@@ -2132,8 +2201,14 @@ async function handleMessage(msg) {
 
       session.paymentContext.activePlans = activePlans;
       const totalBalance = session.paymentContext.totalBalance;
+      const priorRem = Number(session.paymentContext?.totalPriorRemaining || 0);
 
       let milestoneMsg = `💳 *Select Milestone Payment*\n\n`;
+      milestoneMsg += `Outstanding Balance: *₦${Number(totalBalance || 0).toLocaleString('en-NG')}*\n`;
+      if (priorRem > 0) {
+        milestoneMsg += `⚠️ _Includes ₦${priorRem.toLocaleString('en-NG')} Previous Debt (settled first)._\n`;
+      }
+      milestoneMsg += `\n`;
       activePlans.forEach((plan, index) => {
         const amt = Math.round((plan.percent / 100) * totalBalance);
         milestoneMsg += `Reply *${index + 1}* for *${plan.label}* — ${plan.percent}% (₦${amt.toLocaleString('en-NG')})\n`;

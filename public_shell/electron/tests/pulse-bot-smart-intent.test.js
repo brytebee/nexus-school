@@ -3,6 +3,7 @@ const { database } = require('@nexus/engine');
 const {
   detectIntent,
   buildMainMenu,
+  sendFeeStatus,
   sendNewsAnnouncements,
   sendPoliciesAndFaq,
   sendOptionalExtras,
@@ -134,5 +135,46 @@ describe('Pulse Bot — Smart Intent & Knowledge Engine', () => {
     expect(repliedText).toContain('₦15,000');
     expect(repliedText).toContain('Opted In');
     expect(repliedText).toContain('Excursion Ticket');
+  });
+
+  it('sendFeeStatus itemizes prior arrears and FIFO notice for owing students', async () => {
+    const mockDb = {
+      prepare: (sql) => {
+        if (sql.includes('COALESCE(prior_arrears, 0) AS prior_arrears')) {
+          return {
+            get: () => ({ total_billed: 87000, term_billed: 62000, prior_arrears: 25000, total_paid: 10000 })
+          };
+        }
+        if (sql.includes('FROM   student_fees')) {
+          return { all: () => [] };
+        }
+        if (sql.includes('FROM   fee_structures')) {
+          return { all: () => [{ item_name: 'Tuition', amount: 62000 }] };
+        }
+        if (sql.includes('FROM app_settings')) {
+          return { get: () => ({ value: JSON.stringify({ allow_custom_payments: true, installment_plans: [] }) }) };
+        }
+        return { all: () => [], get: () => null };
+      }
+    };
+
+    database.getDb = () => mockDb;
+
+    let repliedText = '';
+    const mockMsg = { reply: async (t) => { repliedText = t; } };
+    const mockSession = {
+      schoolName: 'Potters Berean Christian Academy',
+      students: [{ id: 'STU-142', name: 'JEREMY PHILIP', class_name: 'Grade 4', class_arm: 'ACE' }],
+      termConfig: { academic_session: '2026/2027', term: 'Second Term' }
+    };
+
+    await sendFeeStatus(mockMsg, mockSession, '7066324306');
+
+    expect(repliedText).toContain('Previous Debt (Arrears b/f): ₦25,000');
+    expect(repliedText).toContain('Prev. Debt   : *₦15,000* remaining _(₦25,000 b/f − ₦10,000 paid)_');
+    expect(repliedText).toContain('Current Term : ₦62,000');
+    expect(repliedText).toContain('Arrears Notice:* Balance includes *₦15,000* in Previous Debt');
+    expect(repliedText).toContain('Payments clear Previous Debt first before Current Term Fees.');
+    expect(repliedText).toContain('Total Sibling Balance: ₦77,000');
   });
 });
