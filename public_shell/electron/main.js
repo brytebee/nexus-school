@@ -1274,8 +1274,15 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
         if (earlyBind?.ok && earlyBind.isBound && earlyBind.academicSession) {
             earlyCloudSession = earlyBind.academicSession;
             earlyCloudTerm    = earlyBind.termName || 'First Term';
-            db.prepare('UPDATE school_term_config SET academic_session = ?, term = ? WHERE id = 1')
-              .run(earlyCloudSession, earlyCloudTerm);
+            try { syncWorker.ensurePeriodSyncColumns(db); } catch (_) {}
+            const seededAt = new Date().toISOString();
+            db.prepare(`
+                UPDATE school_term_config
+                SET academic_session = ?, term = ?,
+                    period_updated_at = COALESCE(NULLIF(period_updated_at, ''), ?),
+                    period_version = COALESCE(period_version, 1)
+                WHERE id = 1
+            `).run(earlyCloudSession, earlyCloudTerm, seededAt);
             console.log(`[CloudConnect] ✅ Early term config set to ${earlyCloudSession} / ${earlyCloudTerm} (before auto-billing)`);
         }
     } catch (earlyBindErr) {
@@ -1410,9 +1417,15 @@ ipcMain.handle('sync:cloud-connect', async (_event, { slug, email, pin, authType
             const cloudSession = bindData.academicSession || '2026/2027';
             const cloudTerm = bindData.termName || 'First Term';
             try {
+                try { syncWorker.ensurePeriodSyncColumns(db); } catch (_) {}
+                const seededAt = new Date().toISOString();
                 db.prepare(`
-                    UPDATE school_term_config SET academic_session = ?, term = ? WHERE id = 1
-                `).run(cloudSession, cloudTerm);
+                    UPDATE school_term_config
+                    SET academic_session = ?, term = ?,
+                        period_updated_at = COALESCE(NULLIF(period_updated_at, ''), ?),
+                        period_version = COALESCE(period_version, 1)
+                    WHERE id = 1
+                `).run(cloudSession, cloudTerm, seededAt);
                 db.prepare("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('current_academic_session', ?)").run(cloudSession);
                 db.prepare("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('current_term', ?)").run(cloudTerm);
 
