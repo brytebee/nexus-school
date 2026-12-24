@@ -3241,7 +3241,7 @@ export function FinancialHub() {
               <div>
                 <h3 style={{ margin:0, fontSize:'17px', fontWeight:700 }}>⏳ Previous Debts &amp; Arrears</h3>
                 <p style={{ margin:'4px 0 0', fontSize:'12px', color:'var(--text-dim)' }}>
-                  Opening balances brought forward from before onboarding. Payments clear <strong>0. Previous Debt</strong> before current-term Tuition, PACs (ILS), and PTF Levy.
+                  Unified previous-debt ledger combining manual opening balances and unpaid prior-term balances into a single synced amount. Payments clear <strong>0. Previous Debt</strong> before current-term Tuition, PACs (ILS), and PTF Levy.
                 </p>
               </div>
               <div style={{ display:'flex', gap:'8px', flexWrap:'wrap' }}>
@@ -3296,11 +3296,11 @@ export function FinancialHub() {
                   <tr style={{ background:'rgba(255,255,255,0.04)', textAlign:'left', color:'var(--text-dim)', fontSize:'11px', textTransform:'uppercase' }}>
                     <th style={{ padding:'10px 12px' }}>Student</th>
                     <th style={{ padding:'10px 12px' }}>Class</th>
-                    <th style={{ padding:'10px 12px', textAlign:'right' }}>Old Debt</th>
+                    <th style={{ padding:'10px 12px', textAlign:'right' }}>Previous Debt</th>
                     <th style={{ padding:'10px 12px', textAlign:'right' }}>Recovered</th>
-                    <th style={{ padding:'10px 12px', textAlign:'right' }}>Old Debt Left</th>
+                    <th style={{ padding:'10px 12px', textAlign:'right' }}>Remaining Due</th>
                     <th style={{ padding:'10px 12px', textAlign:'right' }}>Current Term</th>
-                    <th style={{ padding:'10px 12px', textAlign:'right' }}>Prior-Term Bal</th>
+                    <th style={{ padding:'10px 12px', textAlign:'right' }}>Total Balance</th>
                     <th style={{ padding:'10px 12px', textAlign:'right' }}>Actions</th>
                   </tr>
                 </thead>
@@ -3322,7 +3322,7 @@ export function FinancialHub() {
                       <td style={{ padding:'10px 12px', textAlign:'right', color:'#4CAF50' }}>₦{fmt(row.prior_paid)}</td>
                       <td style={{ padding:'10px 12px', textAlign:'right', color: row.prior_remaining > 0 ? '#FF5252' : '#4CAF50', fontWeight:600 }}>₦{fmt(row.prior_remaining)}</td>
                       <td style={{ padding:'10px 12px', textAlign:'right' }}>₦{fmt(row.term_billed)}</td>
-                      <td style={{ padding:'10px 12px', textAlign:'right', color: row.prior_term_balance > 0 ? '#f59e0b' : 'var(--text-dim)' }}>₦{fmt(row.prior_term_balance)}</td>
+                      <td style={{ padding:'10px 12px', textAlign:'right', color: (row.balance || 0) > 0 ? '#f59e0b' : '#4CAF50', fontWeight:600 }}>₦{fmt(row.balance)}</td>
                       <td style={{ padding:'10px 12px', textAlign:'right', whiteSpace:'nowrap' }}>
                         <button
                           onClick={() => {

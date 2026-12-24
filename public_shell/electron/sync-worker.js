@@ -184,6 +184,10 @@ async function pushSchoolDelta() {
     departmentManagers = db.prepare("SELECT * FROM department_managers").all();
   } catch (_) {}
 
+  try {
+    database.consolidatePriorTermArrears(db, termConfig.academic_session, termConfig.term);
+  } catch (_) {}
+
   const attendanceResolver = attendanceLib.createSchoolAttendanceResolver(
     db,
     termConfig.academic_session,
@@ -233,6 +237,7 @@ async function pushSchoolDelta() {
              COALESCE(sf.total_billed, 0) AS total_billed,
              COALESCE(sf.term_billed, 0) AS term_billed,
              COALESCE(sf.prior_arrears, 0) AS prior_arrears,
+             COALESCE(sf.carried_forward, 0) AS carried_forward,
              COALESCE(sf.total_paid, 0) AS total_paid,
              COALESCE(sf.total_billed - sf.total_paid, 0) AS fee_balance,
              sf.status AS fee_status
@@ -250,6 +255,7 @@ async function pushSchoolDelta() {
         total_billed: Number(row.total_billed || 0),
         term_billed: Number(row.term_billed || 0),
         prior_arrears: Number(row.prior_arrears || 0),
+        carried_forward: Number(row.carried_forward || 0),
         total_paid: Number(row.total_paid || 0),
         fee_balance: Number(row.fee_balance || 0),
         fee_status: row.fee_status || null,

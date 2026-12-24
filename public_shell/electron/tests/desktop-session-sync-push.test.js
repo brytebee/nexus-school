@@ -158,4 +158,36 @@ describe('Canonical 2026/2027 default & desktop active period sync push', () => 
     expect(finCall.body.onlineByStudent['STU-FIN-1']).toBe(15000);
     expect(finCall.body.adjustmentsByStudent['STU-FIN-2']).toBe(50000);
   });
+
+  it('auto-consolidates unpaid prior-term balance into Second Term prior_arrears and emits carried_forward in term_fees before push', async () => {
+    db.exec(`
+      DELETE FROM fee_adjustments;
+      DELETE FROM fee_transactions;
+      DELETE FROM student_fees;
+      DELETE FROM students;
+    `);
+    db.prepare(`INSERT INTO students (id, name, class_name, parent_phone, is_active) VALUES ('STU-PRIOR-1', 'Jeremy Philip', 'Grade 1', '08112491539', 1)`).run();
+    db.prepare(`INSERT INTO student_fees (student_id, academic_session, term, term_billed, prior_arrears, total_billed, total_paid, status) VALUES ('STU-PRIOR-1', '2026/2027', 'First Term', 50000, 0, 50000, 35000, 'partial')`).run();
+    db.prepare(`INSERT INTO student_fees (student_id, academic_session, term, term_billed, prior_arrears, total_billed, total_paid, status) VALUES ('STU-PRIOR-1', '2026/2027', 'Second Term', 62000, 0, 62000, 0, 'unpaid')`).run();
+
+    const calls = [];
+    globalThis.fetch = vi.fn(async (url, opts) => {
+      calls.push({ url, body: opts?.body ? JSON.parse(opts.body) : null });
+      return new Response(JSON.stringify({ ok: true, synced_at: '2026-12-24T12:00:00Z' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const res = await pushSchoolDelta();
+    expect(res.ok).toBe(true);
+
+    const pushCall = calls.find((c) => c.url.endsWith('/api/sync/push'));
+    const stu = pushCall.body.delta.students.find((s) => s.id === 'STU-PRIOR-1');
+    expect(stu.prior_arrears).toBe(15000);
+    expect(stu.term_billed).toBe(62000);
+    expect(stu.total_billed).toBe(77000);
+    expect(stu.fee_balance).toBe(77000);
+    expect(stu.term_fees['First Term 2026/2027'].carried_forward).toBe(15000);
+  });
 });

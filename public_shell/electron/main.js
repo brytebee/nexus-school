@@ -6428,6 +6428,13 @@ ipcMain.handle("save-term-config", (event, config) => {
     db.prepare("INSERT OR REPLACE INTO system_settings (key, value) VALUES ('current_term', ?)")
       .run(cleanTerm);
 
+    // Auto-roll any unpaid balances from strictly earlier terms into the active term's unified prior_arrears
+    try {
+      database.consolidatePriorTermArrears(db, cleanSession, cleanTerm);
+    } catch (rollErr) {
+      console.warn('[save-term-config] Prior-term arrears consolidation skipped:', rollErr.message);
+    }
+
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err.message };
@@ -6470,6 +6477,16 @@ function isStudentFeeGated(db, studentId, session, termOrNull) {
 ipcMain.handle("fees:get-roster", (event, { academic_session, term, limit = 15, offset = 0, search = "", filter = "all", class_name = "" }) => {
   try {
     const db = database.getDb();
+    try {
+      const cfg = db.prepare("SELECT academic_session, term FROM school_term_config LIMIT 1").get();
+      if (
+        cfg &&
+        String(cfg.academic_session || "").trim() === String(academic_session || "").trim() &&
+        String(cfg.term || "").trim().toLowerCase() === String(term || "").trim().toLowerCase()
+      ) {
+        database.consolidatePriorTermArrears(db, academic_session, term);
+      }
+    } catch (_) {}
     const searchFilter = buildElectronStudentSearchClause(search, 's');
     const searchClause = searchFilter.clause ? searchFilter.clause : '1=1';
 
@@ -6517,11 +6534,11 @@ ipcMain.handle("fees:get-roster", (event, { academic_session, term, limit = 15, 
         COALESCE(f.total_paid,   0)                              AS total_paid,
         COALESCE(f.total_billed, 0) - COALESCE(f.total_paid, 0) AS balance,
         (
-          SELECT COALESCE(SUM(pf.total_billed - pf.total_paid), 0)
+          SELECT COALESCE(SUM(pf.total_billed - pf.total_paid - COALESCE(pf.carried_forward, 0)), 0)
           FROM student_fees pf
           WHERE pf.student_id = s.id
             AND (pf.academic_session != ? OR pf.term != ?)
-            AND (pf.total_billed - pf.total_paid) > 0
+            AND (pf.total_billed - pf.total_paid - COALESCE(pf.carried_forward, 0)) > 0.005
         )                                                        AS prior_balance,
         COALESCE(f.status,       'unpaid')                       AS status,
         COALESCE(f.next_due_date, '')                            AS next_due_date,
@@ -7340,6 +7357,9 @@ ipcMain.handle("fees:get-arrears", (_event, { academic_session, term, search = "
       sess = sess || cfg?.academic_session || "";
       trm = trm || cfg?.term || "";
     }
+    try {
+      database.consolidatePriorTermArrears(db, sess, trm);
+    } catch (_) {}
     const searchFilter = buildElectronStudentSearchClause(search, 's');
     const searchClauseSql = searchFilter.clause ? `AND ${searchFilter.clause}` : '';
     const rows = db.prepare(`
@@ -7360,11 +7380,11 @@ ipcMain.handle("fees:get-arrears", (_event, { academic_session, term, search = "
         COALESCE(f.total_paid, 0) AS total_paid,
         COALESCE(f.status, 'unpaid') AS status,
         COALESCE((
-          SELECT SUM(pf.total_billed - pf.total_paid)
+          SELECT SUM(pf.total_billed - pf.total_paid - COALESCE(pf.carried_forward, 0))
           FROM student_fees pf
           WHERE pf.student_id = s.id
             AND (TRIM(pf.academic_session) != TRIM(?) OR LOWER(TRIM(pf.term)) != LOWER(TRIM(?)))
-            AND (pf.total_billed - pf.total_paid) > 0
+            AND (pf.total_billed - pf.total_paid - COALESCE(pf.carried_forward, 0)) > 0.005
         ), 0) AS prior_term_balance
       FROM students s
       LEFT JOIN student_fees f
@@ -7375,12 +7395,12 @@ ipcMain.handle("fees:get-arrears", (_event, { academic_session, term, search = "
         AND (
           COALESCE(f.prior_arrears, 0) > 0
           OR COALESCE((
-            SELECT SUM(pf.total_billed - pf.total_paid)
+            SELECT SUM(pf.total_billed - pf.total_paid - COALESCE(pf.carried_forward, 0))
             FROM student_fees pf
             WHERE pf.student_id = s.id
               AND (TRIM(pf.academic_session) != TRIM(?) OR LOWER(TRIM(pf.term)) != LOWER(TRIM(?)))
-              AND (pf.total_billed - pf.total_paid) > 0
-          ), 0) > 0
+              AND (pf.total_billed - pf.total_paid - COALESCE(pf.carried_forward, 0)) > 0.005
+          ), 0) > 0.005
         )
         ${searchClauseSql}
       ORDER BY COALESCE(f.prior_arrears, 0) DESC, s.class_name ASC, s.name ASC
