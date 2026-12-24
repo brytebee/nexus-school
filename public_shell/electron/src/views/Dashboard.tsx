@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { generateSessionsList } from '../lib/sessions';
+import { MiniSparkline } from '../components/AnalyticsCharts';
 
 interface GradeEvent {
   event_type: string;
@@ -14,7 +15,7 @@ interface LivePulse {
 }
 
 interface DashboardProps {
-  onTabChange?: (tab: string) => void;
+  onTabChange?: (tab: string, subTab?: string) => void;
 }
 
 export function Dashboard({ onTabChange }: DashboardProps = {}) {
@@ -36,6 +37,7 @@ export function Dashboard({ onTabChange }: DashboardProps = {}) {
   const [newClassInput, setNewClassInput] = useState('');
   const [passMark, setPassMark] = useState(50);
   const [activeSession, setActiveSession] = useState('2026/2027');
+  const [analyticsOverview, setAnalyticsOverview] = useState<any>(null);
   const [snapshot, setSnapshot] = useState<{
     teachers: number;
     students: number;
@@ -94,7 +96,16 @@ export function Dashboard({ onTabChange }: DashboardProps = {}) {
     }
   }, [isSettingsOpen]);
 
-  useEffect(() => { fetchDbStats(); fetchSettings(); }, []);
+  useEffect(() => {
+    fetchDbStats();
+    fetchSettings();
+    const analyticsApi = (window as any).nexusAPI?.analytics;
+    if (analyticsApi?.getOverview) {
+      analyticsApi.getOverview({}).then((res: any) => {
+        if (res?.ok) setAnalyticsOverview(res);
+      }).catch(() => {});
+    }
+  }, []);
 
   // IPC event listeners
   useEffect(() => {
@@ -360,6 +371,100 @@ export function Dashboard({ onTabChange }: DashboardProps = {}) {
           );
         })}
       </div>
+
+      {/* ── Analytics Pulse Mini-Graphs (Click through to Analytics Hub) ── */}
+      {analyticsOverview && (
+        <div style={{ flexShrink: 0 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', flexWrap: 'wrap', gap: '8px' }}>
+            <h3 style={{ fontSize: '11px', color: 'var(--text-dim)', textTransform: 'uppercase', letterSpacing: '1px', margin: 0 }}>
+              Analytics Pulse — {analyticsOverview.period?.term || ''} {analyticsOverview.period?.academic_session || ''}
+            </h3>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+              <button
+                onClick={() => onTabChange?.('analytics', 'students')}
+                className="secondary-btn"
+                style={{ fontSize: '10px', padding: '4px 10px' }}
+              >
+                🎓 Student Trends
+              </button>
+              <button
+                onClick={() => onTabChange?.('analytics', 'teachers')}
+                className="secondary-btn"
+                style={{ fontSize: '10px', padding: '4px 10px' }}
+              >
+                👩‍🏫 Teacher History
+              </button>
+              {Number(analyticsOverview.unarchivedLegacyTermsCount || 0) > 0 && (
+                <button
+                  onClick={() => onTabChange?.('analytics', 'legacy')}
+                  className="secondary-btn"
+                  style={{ fontSize: '10px', padding: '4px 10px', color: '#fbbf24', borderColor: 'rgba(245,158,11,0.4)' }}
+                >
+                  🗄️ {analyticsOverview.unarchivedLegacyTermsCount} Unarchived
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
+            {[
+              {
+                title: 'Academic Average',
+                value: `${Number(analyticsOverview.kpis?.schoolAverage || 0).toFixed(1)}%`,
+                sub: `Pass rate ${Number(analyticsOverview.kpis?.passRate || 0).toFixed(0)}%`,
+                color: '#10b981',
+                subTab: 'overview',
+                points: (analyticsOverview.termTrends || []).map((t: any) => ({ label: t.label, value: t.school_average })),
+                id: 'dash-acad',
+              },
+              {
+                title: 'Attendance Rate',
+                value: `${Number(analyticsOverview.kpis?.avgAttendancePct || 0).toFixed(1)}%`,
+                sub: `${(analyticsOverview.attendanceAlerts || []).length} below 85%`,
+                color: '#38bdf8',
+                subTab: 'classes',
+                points: (analyticsOverview.termTrends || []).map((t: any) => ({ label: t.label, value: t.avg_attendance_pct })),
+                id: 'dash-att',
+              },
+              {
+                title: 'Fee Collection',
+                value: `${Number(analyticsOverview.kpis?.collectionRate || 0).toFixed(1)}%`,
+                sub: `${analyticsOverview.feeDefaultersCount || 0} owing`,
+                color: '#f59e0b',
+                subTab: 'students',
+                points: (analyticsOverview.termTrends || []).map((t: any) => ({ label: t.label, value: t.collection_rate })),
+                id: 'dash-fee',
+              },
+            ].map((card) => (
+              <button
+                key={card.id}
+                onClick={() => onTabChange?.('analytics', card.subTab)}
+                style={{
+                  textAlign: 'left',
+                  background: 'rgba(255,255,255,0.03)',
+                  border: '1px solid var(--glass-border)',
+                  borderRadius: '14px',
+                  padding: '12px 14px',
+                  cursor: 'pointer',
+                  transition: 'border-color 0.2s, transform 0.2s',
+                  color: '#fff',
+                }}
+                title={`Open ${card.title} in Analytics Hub`}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '4px' }}>
+                  <span style={{ fontSize: '11px', fontWeight: 700, color: 'var(--text-dim)' }}>{card.title}</span>
+                  <span style={{ fontSize: '10px', color: card.color, fontWeight: 700 }}>Details →</span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', marginBottom: '4px' }}>
+                  <span style={{ fontSize: '20px', fontWeight: 900, color: card.color }}>{card.value}</span>
+                  <span style={{ fontSize: '10px', color: 'var(--text-dim)' }}>{card.sub}</span>
+                </div>
+                <MiniSparkline id={card.id} data={card.points} color={card.color} height={40} />
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* ── Live Feed Section ── */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', flexShrink: 0 }}>

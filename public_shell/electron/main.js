@@ -6663,7 +6663,21 @@ ipcMain.handle("analytics:get-student-history", (_event, params = {}) => {
     const db = database.getDb();
     ensureTermCalendarSchema(db);
     const studentId = typeof params === 'string' ? params : (params.studentId || params.student_id || params.id);
-    return analyticsEngine.getStudentLongitudinalHistory(db, studentId);
+    const result = analyticsEngine.getStudentLongitudinalHistory(db, studentId);
+    if (result && result.ok) {
+      let websiteUrl = '';
+      try {
+        websiteUrl = String(db.prepare("SELECT value FROM app_settings WHERE key = 'school_website_url'").get()?.value || '').replace(/\/+$/, '');
+        if (!websiteUrl) {
+          const slug = String(
+            db.prepare("SELECT value FROM app_settings WHERE key IN ('portal_slug','school_slug','school_cloud_id') LIMIT 1").get()?.value || ''
+          ).trim();
+          if (slug) websiteUrl = `https://sch.nexusos.com.ng/${slug}`;
+        }
+      } catch (_) {}
+      result.school_website_url = websiteUrl;
+    }
+    return result;
   } catch (err) {
     return { ok: false, error: err.message };
   }

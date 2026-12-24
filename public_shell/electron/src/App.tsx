@@ -23,7 +23,7 @@ import { ResultStudio } from "./views/ResultStudio";
 import { SovereignPortal } from "./views/SovereignPortal";
 import { PortalContent } from "./views/PortalContent";
 import { LiveQuiz } from "./views/LiveQuiz";
-import { AnalyticsDashboard } from "./views/AnalyticsDashboard";
+import { AnalyticsDashboard, type AnalyticsSubTab } from "./views/AnalyticsDashboard";
 import { NotesMarketplace } from "./views/NotesMarketplace";
 import { SkillMastery } from "./views/SkillMastery";
 import UpdateBanner from "./components/UpdateBanner";
@@ -93,6 +93,7 @@ function App() {
   const [isHelpOpen, setIsHelpOpen] = useState<boolean>(false);
   const [isGuideOpen, setIsGuideOpen] = useState<boolean>(false);
   const [guideModule, setGuideModule] = useState<string>("");
+  const [analyticsSubTab, setAnalyticsSubTab] = useState<AnalyticsSubTab>("overview");
 
   // ── Version Update Notification State ─────────────────────────────────────
   const [availableUpdate, setAvailableUpdate] = useState<VersionUpdateInfo | null>(null);
@@ -227,7 +228,10 @@ function App() {
     return () => window.removeEventListener('nexus:navigate-tab', handleNav);
   }, []);
 
-  const navigateTo = (tab: string, pushToHistory = true) => {
+  const navigateTo = (tab: string, pushToHistory = true, subTab?: string) => {
+    if (tab === "analytics" && subTab) {
+      setAnalyticsSubTab(subTab as AnalyticsSubTab);
+    }
     setActiveTab(tab);
     localStorage.setItem("nexus_nav_activeTab", tab);
     fetchQuota();
@@ -243,7 +247,11 @@ function App() {
     const handleNav = (e: Event) => {
       const customEvent = e as CustomEvent;
       if (customEvent.detail) {
-        navigateTo(customEvent.detail, true);
+        if (typeof customEvent.detail === "object" && customEvent.detail.tab) {
+          navigateTo(customEvent.detail.tab, true, customEvent.detail.subTab);
+        } else {
+          navigateTo(customEvent.detail, true);
+        }
       }
     };
     window.addEventListener('nexus-nav', handleNav);
@@ -270,7 +278,7 @@ function App() {
   const renderActiveView = () => {
     switch (activeTab) {
       case "dashboard":
-        return <Dashboard onTabChange={(tab) => navigateTo(tab, true)} />;
+        return <Dashboard onTabChange={(tab, subTab) => navigateTo(tab, true, subTab)} />;
       case "teachers":
         return <Teachers />;
       case "students":
@@ -304,7 +312,7 @@ function App() {
       case "live-quiz":
         return <LiveQuiz />;
       case "analytics":
-        return <AnalyticsDashboard onOpenHelp={() => setIsHelpOpen(true)} />;
+        return <AnalyticsDashboard onOpenHelp={() => setIsHelpOpen(true)} initialSubTab={analyticsSubTab} />;
       case "notes-marketplace":
         return <NotesMarketplace />;
       case "skill-mastery":

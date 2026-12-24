@@ -640,6 +640,7 @@ function detectIntent(text) {
   if (!text) return 'UNKNOWN';
   const clean = text.toLowerCase().trim();
 
+  if (/\b(transcript|statement\s+of\s+results?|certificate|testimonial|transfer\s+clearance|clearance\s+letter)\b/.test(clean)) return 'DOCUMENTS';
   if (/\b(fee|fees|pay|payment|billed|balance|owing|tuition|cost)\b/.test(clean)) return 'FEES';
   if (/\b(news|announcements?|notice|ptas?|updates?)\b/.test(clean)) return 'NEWS';
   if (/\b(policy|policies|rules?|faqs?|resumption|calendar|term date|dates?)\b/.test(clean)) return 'POLICIES';
@@ -660,8 +661,9 @@ function buildMainMenu(schoolName) {
     `*3.* 💳 Fee Status & Pay Online\n` +
     `*4.* 🧩 Optional Extras (Uniforms, Books & Materials)\n` +
     `*5.* 📢 School News & Announcements\n` +
-    `*6.* 📋 School Policies & Resumption Calendar\n\n` +
-    `_Reply with 1, 2, 3, 4, 5, or 6, or type any question naturally._`
+    `*6.* 📋 School Policies & Resumption Calendar\n` +
+    `*7.* 📜 Official Transcripts, Statements & Certificates\n\n` +
+    `_Reply with 1–7, or type any question naturally._`
   );
 }
 
@@ -693,6 +695,65 @@ function buildTermMenu() {
     `*2.* Second Term\n` +
     `*3.* Third Term\n\n` +
     `_Reply with 1, 2, or 3._`
+  );
+}
+
+// ─── Official Documents Website-Only Redirect ─────────────────────────────────
+function detectRequestedDocType(text) {
+  const clean = String(text || "").toLowerCase();
+  if (/statement/.test(clean)) return "statement_of_results";
+  if (/certificate|testimonial|clearance/.test(clean)) return "certificate";
+  return "transcript";
+}
+
+function resolveSchoolWebsiteUrl(db) {
+  try {
+    const raw = db?.prepare?.("SELECT value FROM app_settings WHERE key = 'school_website_url'")?.get?.()?.value;
+    if (raw && /^https?:\/\//i.test(String(raw).trim())) {
+      return String(raw).trim().replace(/\/+$/, "");
+    }
+    const slug =
+      db?.prepare?.("SELECT value FROM app_settings WHERE key = 'portal_slug'")?.get?.()?.value ||
+      db?.prepare?.("SELECT value FROM app_settings WHERE key = 'school_slug'")?.get?.()?.value ||
+      db?.prepare?.("SELECT value FROM app_settings WHERE key = 'school_cloud_id'")?.get?.()?.value ||
+      "portal";
+    return `https://sch.nexusos.com.ng/${String(slug).trim() || "portal"}`;
+  } catch (_) {
+    return "https://sch.nexusos.com.ng/portal";
+  }
+}
+
+function buildOfficialDocumentRedirectMessage(schoolName, websiteUrl, docType = "transcript", studentId = null) {
+  const labels = {
+    transcript: "Official Academic Transcript",
+    statement_of_results: "Cumulative Statement of Results",
+    certificate: "Certificate / Testimonial / Transfer Clearance",
+  };
+  const base = String(websiteUrl || "https://sch.nexusos.com.ng/portal").replace(/\/+$/, "");
+  const params = new URLSearchParams({ type: docType });
+  if (studentId) params.set("student", studentId);
+  const url = `${base}/documents?${params.toString()}`;
+  return (
+    `📜 *${labels[docType] || "Official School Documents"} — ${schoolName}*\n${DIV}\n` +
+    `Official Transcripts, Statements of Results, and Certificates are paid for, issued with their own individual PIN, and downloaded *exclusively on the school website* (not via WhatsApp).\n\n` +
+    `🔗 *Request & Download Here:*\n${url}\n\n` +
+    `_Each document type requires its own dedicated PIN (separate from term Result Checker PINs) and includes a QR authenticity verification code._\n\n` +
+    `Reply *0* for Main Menu.`
+  );
+}
+
+async function sendOfficialDocumentRedirect(msg, session, rawText = "") {
+  const db = database.getDb();
+  const websiteUrl = resolveSchoolWebsiteUrl(db);
+  const docType = detectRequestedDocType(rawText);
+  const primaryStudentId = session?.students?.length === 1 ? session.students[0].id : null;
+  await msg.reply(
+    buildOfficialDocumentRedirectMessage(
+      session?.schoolName || "Nexus School",
+      websiteUrl,
+      docType,
+      primaryStudentId
+    )
   );
 }
 
@@ -1798,6 +1859,7 @@ async function handleMessage(msg) {
 
     const detected = looksLikePin ? "RESULTS" : detectIntent(text);
     const intentChoiceMap = {
+      DOCUMENTS: "documents",
       FEES: "fees",
       EXTRAS: "extras",
       NEWS: "news",
@@ -1809,6 +1871,12 @@ async function handleMessage(msg) {
 
     if (inferredChoice) {
       session.menuChoice = inferredChoice;
+      if (inferredChoice === "documents") {
+        await sendOfficialDocumentRedirect(msg, session, text);
+        session.state = STATE.MENU;
+        setSession(matchable, session);
+        return;
+      }
       if (inferredChoice === "fees") {
         await sendFeeStatus(msg, session, matchable);
         // sendFeeStatus sets its own session state (AWAITING_PAYMENT_OPTION or
@@ -1868,8 +1936,10 @@ async function handleMessage(msg) {
       4: "extras",
       5: "news",
       6: "policies",
+      7: "documents",
     };
     const intentChoiceMap = {
+      DOCUMENTS: "documents",
       FEES: "fees",
       EXTRAS: "extras",
       NEWS: "news",
@@ -1880,11 +1950,18 @@ async function handleMessage(msg) {
     const choice = choiceMap[numericInput] || intentChoiceMap[detectIntent(text)];
 
     if (!choice) {
-      await msg.reply("Please reply with *1*, *2*, *3*, *4*, *5*, or *6* to choose an option, or *0* for Main Menu.");
+      await msg.reply("Please reply with *1* to *7* to choose an option, or *0* for Main Menu.");
       return;
     }
 
     session.menuChoice = choice;
+
+    if (choice === "documents") {
+      await sendOfficialDocumentRedirect(msg, session, text);
+      session.state = STATE.MENU;
+      setSession(matchable, session);
+      return;
+    }
 
     if (choice === "fees") {
       await sendFeeStatus(msg, session, matchable);
@@ -3109,6 +3186,9 @@ module.exports = {
   sendNewsAnnouncements,
   sendPoliciesAndFaq,
   sendOptionalExtras,
+  sendOfficialDocumentRedirect,
+  buildOfficialDocumentRedirectMessage,
+  detectRequestedDocType,
 
   // ── Phone Normalisation & Access Gate Exports (for unit testing) ──────────────
   getMatchableDigits,

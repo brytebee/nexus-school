@@ -55,11 +55,11 @@ export function NavSidebar({ activeTab, onTabChange, isCollapsed, onOpenHelp }: 
     { id: 'portal-content', label: 'Portal Content', icon: '📰' },
     { id: 'scholar', label: 'Nexus Scholar', icon: '🧠' },
     { id: 'cbt', label: 'CBT Arena', icon: '💎' },
+    { id: 'analytics', label: 'Analytics Hub', icon: '📈' },
   ];
 
   const comingSoonItems = [
     { id: 'live-quiz', label: 'Live Quiz System', icon: '⚡' },
-    { id: 'analytics', label: 'Analytics Dashboard', icon: '📈' },
     { id: 'notes-marketplace', label: 'Notes Marketplace', icon: '📚' },
     { id: 'skill-mastery', label: 'Skill Mastery', icon: '🎯' },
   ];

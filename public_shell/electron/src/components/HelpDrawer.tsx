@@ -106,9 +106,9 @@ const VIEW_HELP: Record<string, HelpItem> = {
   },
   analytics: {
     icon: '📈',
-    title: 'Analytics Dashboard',
+    title: 'Analytics & Archive Hub',
     tier: null,
-    desc: 'At-risk student flagging, subject heatmaps, and grade progression charts — coming in the next release.'
+    desc: 'Longitudinal school analytics, closed-term archives, student history and subject zoom, teacher career and reassignment timelines, historical class cohorts, and legacy term backfill.'
   },
   'notes-marketplace': {
     icon: '📚',

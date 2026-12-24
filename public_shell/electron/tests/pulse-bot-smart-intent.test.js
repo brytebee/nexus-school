@@ -7,6 +7,8 @@ const {
   sendNewsAnnouncements,
   sendPoliciesAndFaq,
   sendOptionalExtras,
+  buildOfficialDocumentRedirectMessage,
+  detectRequestedDocType,
 } = require('../pulse-bot.js');
 
 describe('Pulse Bot — Smart Intent & Knowledge Engine', () => {
@@ -176,5 +178,25 @@ describe('Pulse Bot — Smart Intent & Knowledge Engine', () => {
     expect(repliedText).toContain('Arrears Notice:* Balance includes *₦15,000* in Previous Debt');
     expect(repliedText).toContain('Payments clear Previous Debt first before Current Term Fees.');
     expect(repliedText).toContain('Total Sibling Balance: ₦77,000');
+  });
+
+  it('redirects Transcript, Statement of Results, and Certificate requests to school-website', () => {
+    expect(detectIntent('I need my child transcript please')).toBe('DOCUMENTS');
+    expect(detectIntent('how do I get statement of results')).toBe('DOCUMENTS');
+    expect(detectIntent('request transfer clearance certificate')).toBe('DOCUMENTS');
+    expect(detectRequestedDocType('statement of results')).toBe('statement_of_results');
+    expect(detectRequestedDocType('school certificate')).toBe('certificate');
+    expect(detectRequestedDocType('academic transcript')).toBe('transcript');
+
+    const msg = buildOfficialDocumentRedirectMessage(
+      'Potters Berean',
+      'https://thepotters.nexusos.com.ng/',
+      'transcript',
+      'STU-101'
+    );
+    expect(msg).toContain('https://thepotters.nexusos.com.ng/documents?type=transcript&student=STU-101');
+    expect(msg).toContain('exclusively on the school website');
+    expect(msg).toContain('dedicated PIN');
+    expect(buildMainMenu('Potters Berean')).toContain('Official Transcripts, Statements & Certificates');
   });
 });
