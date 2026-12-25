@@ -2994,7 +2994,7 @@ function startMessageQueueWorker() {
 // ── Module-scope Paystack Payment Processors ──────────────────────────────────
 // These MUST live at module scope so the ui-ready handler and the poller
 // can call them. Defining them inside createWindow() made them unreachable.
-async function processSuccessfulPayment(ref, amountInKobo, transactionId = null) {
+async function processSuccessfulPayment(ref, amountInKobo, transactionId = null, preferredAllocations = null) {
   const db = database.getDb();
   const session = db.prepare("SELECT * FROM fee_payment_sessions WHERE paystack_ref = ?").get(ref);
 
@@ -3020,7 +3020,7 @@ async function processSuccessfulPayment(ref, amountInKobo, transactionId = null)
   }
   // Fix: Only record the base amount raised (session.total_amount) in the school's ledger database.
   // The full charge paid by the parent is stored in Paystack metadata/dashboard.
-  const totalPaidNaira = session.total_amount;
+  const totalPaidNaira = Number(session.total_amount || 0);
   let remainingPaid = totalPaidNaira;
 
   const termConfig = db.prepare("SELECT * FROM school_term_config WHERE id = 1").get();
@@ -3036,23 +3036,104 @@ async function processSuccessfulPayment(ref, amountInKobo, transactionId = null)
   db.transaction(() => {
     db.prepare("UPDATE fee_payment_sessions SET status = 'settled', settled_at = datetime('now'), paystack_tx_id = ? WHERE id = ?").run(transactionId, session.id);
 
-    for (const studentId of studentIds) {
-      if (remainingPaid <= 0) break;
-
+    // Build sibling fee state slices for strict Two-Pass Family Arrears-First Waterfall:
+    //   Pass 1 clears unpaid prior_arrears across ALL siblings first.
+    //   Pass 2 clears remaining current-term balances across siblings.
+    //   Pass 3 holds leftover in student_fee_advances on studentIds[0].
+    const siblingStates = studentIds.map((studentId) => {
       const feesRow = db.prepare(`
-        SELECT COALESCE(total_billed, 0) as total_billed, COALESCE(total_paid, 0) as total_paid 
-        FROM student_fees 
+        SELECT COALESCE(total_billed, 0) as total_billed,
+               COALESCE(prior_arrears, 0) as prior_arrears,
+               COALESCE(total_paid, 0) as total_paid
+        FROM student_fees
         WHERE student_id = ? AND academic_session = ? AND term = ?
       `).get(studentId, academicSession, term);
 
-      const totalBilled = feesRow?.total_billed || 0;
-      const totalPaid   = feesRow?.total_paid   || 0;
-      const balance     = totalBilled - totalPaid;
+      const totalBilled = Number(feesRow?.total_billed || 0);
+      const priorArrears = Math.max(0, Number(feesRow?.prior_arrears || 0));
+      const totalPaid = Math.max(0, Number(feesRow?.total_paid || 0));
+      const balance = Math.max(0, totalBilled - totalPaid);
+      const priorPaid = Math.min(totalPaid, priorArrears);
+      const priorRemaining = Math.min(balance, Math.max(0, priorArrears - priorPaid));
+      const termRemaining = Math.max(0, balance - priorRemaining);
 
-      if (balance <= 0) continue;
+      return {
+        studentId,
+        totalBilled,
+        priorArrears,
+        totalPaid,
+        balance,
+        priorRemaining,
+        termRemaining,
+        allocated: 0,
+      };
+    });
 
-      const allocation = Math.min(remainingPaid, balance);
-      remainingPaid -= allocation;
+    // Honor cloud preferredAllocations ONLY when it matches studentIds, sums to totalPaidNaira,
+    // and does not violate arrears-first ordering (never leave a sibling owing prior_arrears
+    // while crediting current-term tuition to another sibling).
+    let usedPreferred = false;
+    if (Array.isArray(preferredAllocations) && preferredAllocations.length > 0 && siblingStates.length > 0) {
+      const byId = new Map(siblingStates.map((s) => [s.studentId, s]));
+      const prefMap = new Map();
+      let prefSum = 0;
+      let allMatched = true;
+      for (const a of preferredAllocations) {
+        const sid = String(a?.student_id || '').trim();
+        const amt = Math.max(0, Number(a?.amount || 0));
+        if (!sid || !byId.has(sid)) {
+          allMatched = false;
+          break;
+        }
+        prefMap.set(sid, (prefMap.get(sid) || 0) + amt);
+        prefSum += amt;
+      }
+      if (allMatched && Math.abs(prefSum - totalPaidNaira) <= 1) {
+        let violatesArrearsPriority = false;
+        let hasAnyUnpaidPriorLeft = false;
+        let hasAnyTermOverCredit = false;
+        for (const s of siblingStates) {
+          const alloc = prefMap.get(s.studentId) || 0;
+          if (s.priorRemaining > alloc + 0.01) hasAnyUnpaidPriorLeft = true;
+          if (alloc > s.priorRemaining + 0.01) hasAnyTermOverCredit = true;
+        }
+        if (hasAnyUnpaidPriorLeft && hasAnyTermOverCredit) {
+          violatesArrearsPriority = true;
+        }
+        if (!violatesArrearsPriority) {
+          for (const s of siblingStates) {
+            const alloc = Math.min(s.balance, prefMap.get(s.studentId) || 0);
+            s.allocated = alloc;
+            remainingPaid = Math.max(0, remainingPaid - alloc);
+          }
+          usedPreferred = true;
+        }
+      }
+    }
+
+    if (!usedPreferred) {
+      // Pass 1: Clear Previous Debt (prior_arrears) across ALL siblings first
+      for (const s of siblingStates) {
+        if (remainingPaid <= 0) break;
+        if (s.priorRemaining <= 0) continue;
+        const take = Math.min(remainingPaid, s.priorRemaining);
+        s.allocated += take;
+        remainingPaid -= take;
+      }
+      // Pass 2: Clear remaining current-term balances
+      for (const s of siblingStates) {
+        if (remainingPaid <= 0) break;
+        if (s.termRemaining <= 0) continue;
+        const take = Math.min(remainingPaid, s.termRemaining);
+        s.allocated += take;
+        remainingPaid -= take;
+      }
+    }
+
+    for (const stState of siblingStates) {
+      const allocation = stState.allocated;
+      if (allocation <= 0) continue;
+      const { studentId, totalBilled } = stState;
 
       try {
         db.prepare(`
@@ -3081,6 +3162,10 @@ async function processSuccessfulPayment(ref, amountInKobo, transactionId = null)
           status     = excluded.status,
           updated_at = datetime('now')
       `).run(studentId, academicSession, term, totalBilled, total_paid_sum, status);
+
+      try {
+        db.prepare(`UPDATE students SET fee_status = ? WHERE id = ?`).run(status, studentId);
+      } catch (_) {}
 
       const sName = db.prepare("SELECT name FROM students WHERE id = ?").get(studentId)?.name || `Student ID ${studentId}`;
       receiptRecords.push({ name: sName, amount: allocation, balance: Math.max(0, totalBilled - total_paid_sum) });

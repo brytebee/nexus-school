@@ -843,7 +843,7 @@ async function pullPendingSyncEvents() {
           // It MUST run while the local session is still 'pending' — if the
           // UPDATE ran first the guard inside processSuccessfulPayment would
           // return early and nothing would be written.
-          await _onPaymentSettled(paystack_ref, Math.round((amount || 0) * 100), null);
+          await _onPaymentSettled(paystack_ref, Math.round((amount || 0) * 100), null, ev.payload?.allocations);
 
           // Store the Cloudinary receipt URL if the cloud webhook generated one
           if (receipt_url) {
