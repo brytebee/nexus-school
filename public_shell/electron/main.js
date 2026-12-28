@@ -7281,7 +7281,10 @@ ipcMain.handle("fees:get-summary", (event, { academic_session, term, search = ""
         ${classClause}
     `).get(...sumParams);
 
-    const net_billable = summary ? Math.max(0, (summary.total_billed || 0) - (summary.total_adjustments || 0)) : 0;
+    // student_fees.total_billed already deducts fee_adjustments in recalculateStudentFeeRecord,
+    // so total_billed IS the net billable target after waivers; gross_billed adds waivers back.
+    const gross_billed = summary ? (summary.total_billed || 0) + (summary.total_adjustments || 0) : 0;
+    const net_billable = summary ? (summary.total_billed || 0) : 0;
     const bucket_breakdown = database.computeFeeBucketBreakdown(db, {
       academic_session,
       term,
@@ -7295,6 +7298,7 @@ ipcMain.handle("fees:get-summary", (event, { academic_session, term, search = ""
       partial: 0,
       unpaid: 0,
       total: 0,
+      gross_billed: 0,
       total_billed: 0,
       total_paid: 0,
       manual_paid: 0,
@@ -7303,7 +7307,7 @@ ipcMain.handle("fees:get-summary", (event, { academic_session, term, search = ""
       net_billable: 0,
       bucket_breakdown
     };
-    return { ok: true, data: summary ? { ...fallback, ...summary, net_billable, bucket_breakdown } : fallback };
+    return { ok: true, data: summary ? { ...fallback, ...summary, gross_billed, net_billable, bucket_breakdown } : fallback };
   } catch (err) {
     console.error("[Fees] get-summary error:", err);
     return { ok: false, error: err.message, data: { outstanding: 0, cleared: 0, partial: 0, unpaid: 0, total: 0 } };

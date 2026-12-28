@@ -201,6 +201,7 @@ export function FinancialHub() {
     partial: number;
     unpaid: number;
     total: number;
+    gross_billed?: number;
     total_billed?: number;
     total_paid?: number;
     manual_paid?: number;
@@ -208,11 +209,14 @@ export function FinancialHub() {
     total_adjustments?: number;
     net_billable?: number;
     bucket_breakdown?: {
+      prior_arrears?: { billed: number; collected: number; outstanding: number };
       tuition: { billed: number; collected: number; outstanding: number };
       ptf: { billed: number; collected: number; outstanding: number };
       pacs: { billed: number; collected: number; outstanding: number };
+      online?: { prior_arrears?: number; tuition: number; ptf: number; pacs: number };
     };
   } | null>(null);
+  const [bucketViewMode, setBucketViewMode] = useState<'all' | 'online'>('all');
   const [searchVal, setSearchVal] = useState('');
   const [adjMatchedStudents, setAdjMatchedStudents] = useState<{ id: string; name: string; class_name: string }[]>([]);
 
@@ -2744,17 +2748,17 @@ export function FinancialHub() {
                 </div>
               </div>
 
-              {/* Card 2: Total Billed */}
+              {/* Card 2: Gross Billed */}
               <div style={{ minWidth:'240px', flexShrink:0, scrollSnapAlign:'start', background:'linear-gradient(135deg, rgba(148,163,184,0.1), rgba(15,23,42,0.6))', border:'1px solid rgba(148,163,184,0.2)', borderRadius:'14px', padding:'18px 20px' }}>
                 <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
-                  <span style={{ fontSize:'11px', fontWeight:700, textTransform:'uppercase', color:'#94a3b8', letterSpacing:'0.5px' }}>Total Billed</span>
+                  <span style={{ fontSize:'11px', fontWeight:700, textTransform:'uppercase', color:'#94a3b8', letterSpacing:'0.5px' }}>Gross Billed</span>
                   <span style={{ fontSize:'16px' }}>🎓</span>
                 </div>
                 <div style={{ fontSize:'24px', fontWeight:800, color:'#f1f5f9', fontFamily:'var(--font-mono)', marginTop:'8px' }}>
-                  ₦{fmt(dbSummary?.total_billed || 0)}
+                  ₦{fmt(dbSummary?.gross_billed ?? ((dbSummary?.total_billed || 0) + (dbSummary?.total_adjustments || 0)))}
                 </div>
                 <div style={{ fontSize:'11px', color:'var(--text-dim)', marginTop:'6px' }}>
-                  Gross tuition &amp; levies across {dbSummary?.total || 0} students
+                  Before ₦{fmt(dbSummary?.total_adjustments || 0)} waivers · {dbSummary?.total || 0} students
                 </div>
               </div>
 
@@ -2765,10 +2769,10 @@ export function FinancialHub() {
                   <span style={{ fontSize:'16px' }}>🎯</span>
                 </div>
                 <div style={{ fontSize:'24px', fontWeight:800, color:'#c7d2fe', fontFamily:'var(--font-mono)', marginTop:'8px' }}>
-                  ₦{fmt(dbSummary?.net_billable ?? Math.max(0, (dbSummary?.total_billed || 0) - (dbSummary?.total_adjustments || 0)))}
+                  ₦{fmt(dbSummary?.net_billable ?? dbSummary?.total_billed ?? 0)}
                 </div>
                 <div style={{ fontSize:'11px', color:'rgba(165,180,252,0.8)', marginTop:'6px' }}>
-                  Target after ₦{fmt(dbSummary?.total_adjustments || 0)} waivers
+                  Payable after ₦{fmt(dbSummary?.total_adjustments || 0)} waivers
                 </div>
               </div>
 
@@ -2859,39 +2863,82 @@ export function FinancialHub() {
                 </div>
               </div>
 
-              {/* Card 9: Main Account Bucket Allocation (Tuition · PTF · PACs) */}
-              <div style={{ minWidth:'290px', flexShrink:0, scrollSnapAlign:'start', background:'linear-gradient(135deg, rgba(14,165,233,0.14), rgba(15,23,42,0.65))', border:'1px solid rgba(56,189,248,0.3)', borderRadius:'14px', padding:'18px 20px', display:'flex', flexDirection:'column', justifyContent:'space-between' }}>
-                <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
-                  <span style={{ fontSize:'11px', fontWeight:700, textTransform:'uppercase', color:'#38bdf8', letterSpacing:'0.5px' }}>Main Bucket Allocation</span>
-                  <span style={{ fontSize:'16px' }}>🏛️</span>
-                </div>
-                <div style={{ display:'flex', flexDirection:'column', gap:'5px', marginTop:'8px', fontSize:'12px' }}>
-                  <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
-                    <span style={{ color:'#cbd5e1', fontWeight:600 }}>Tuition</span>
-                    <span style={{ fontFamily:'var(--font-mono)', fontWeight:700, color:'#6ee7b7' }}>
-                      ₦{fmt(dbSummary?.bucket_breakdown?.tuition?.collected || 0)}
-                      <span style={{ fontSize:'10px', color:'rgba(148,163,184,0.85)', fontWeight:500 }}> / ₦{fmt(dbSummary?.bucket_breakdown?.tuition?.billed || 0)}</span>
-                    </span>
+              {/* Card 9: Bucket Allocation (Previous Debt · Tuition · PTF · PACs) */}
+              {(() => {
+                const bb = dbSummary?.bucket_breakdown;
+                const isOnline = bucketViewMode === 'online';
+                const priorCollected = isOnline ? (bb?.online?.prior_arrears || 0) : (bb?.prior_arrears?.collected || 0);
+                const tuitionCollected = isOnline ? (bb?.online?.tuition || 0) : (bb?.tuition?.collected || 0);
+                const ptfCollected = isOnline ? (bb?.online?.ptf || 0) : (bb?.ptf?.collected || 0);
+                const pacsCollected = isOnline ? (bb?.online?.pacs || 0) : (bb?.pacs?.collected || 0);
+                const priorBilled = bb?.prior_arrears?.billed || 0;
+                const tuitionBilled = bb?.tuition?.billed || 0;
+                const ptfBilled = bb?.ptf?.billed || 0;
+                const pacsBilled = bb?.pacs?.billed || 0;
+                const bucketTotalCollected = priorCollected + tuitionCollected + ptfCollected + pacsCollected;
+                const bucketTotalBilled = priorBilled + tuitionBilled + ptfBilled + pacsBilled;
+                return (
+                  <div style={{ minWidth:'320px', flexShrink:0, scrollSnapAlign:'start', background:'linear-gradient(135deg, rgba(14,165,233,0.14), rgba(15,23,42,0.65))', border:'1px solid rgba(56,189,248,0.3)', borderRadius:'14px', padding:'16px 20px', display:'flex', flexDirection:'column', justifyContent:'space-between' }}>
+                    <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', gap:'8px' }}>
+                      <span style={{ fontSize:'11px', fontWeight:700, textTransform:'uppercase', color:'#38bdf8', letterSpacing:'0.5px' }}>Bucket Allocation</span>
+                      <div style={{ display:'flex', background:'rgba(15,23,42,0.7)', borderRadius:'8px', padding:'2px', border:'1px solid rgba(56,189,248,0.2)' }}>
+                        <button
+                          onClick={() => setBucketViewMode('all')}
+                          style={{ fontSize:'10px', fontWeight:700, padding:'2px 7px', borderRadius:'6px', border:'none', cursor:'pointer', background: !isOnline ? '#0ea5e9' : 'transparent', color: !isOnline ? '#0f172a' : '#94a3b8' }}
+                        >
+                          All
+                        </button>
+                        <button
+                          onClick={() => setBucketViewMode('online')}
+                          style={{ fontSize:'10px', fontWeight:700, padding:'2px 7px', borderRadius:'6px', border:'none', cursor:'pointer', background: isOnline ? '#10b981' : 'transparent', color: isOnline ? '#0f172a' : '#94a3b8' }}
+                        >
+                          Paystack
+                        </button>
+                      </div>
+                    </div>
+                    <div style={{ display:'flex', flexDirection:'column', gap:'4px', marginTop:'8px', fontSize:'12px' }}>
+                      <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                        <span style={{ color:'#fbbf24', fontWeight:600 }}>Prev. Debt</span>
+                        <span style={{ fontFamily:'var(--font-mono)', fontWeight:700, color:'#fde68a' }}>
+                          ₦{fmt(priorCollected)}
+                          <span style={{ fontSize:'10px', color:'rgba(148,163,184,0.85)', fontWeight:500 }}> / ₦{fmt(priorBilled)}</span>
+                        </span>
+                      </div>
+                      <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                        <span style={{ color:'#cbd5e1', fontWeight:600 }}>Tuition</span>
+                        <span style={{ fontFamily:'var(--font-mono)', fontWeight:700, color:'#6ee7b7' }}>
+                          ₦{fmt(tuitionCollected)}
+                          <span style={{ fontSize:'10px', color:'rgba(148,163,184,0.85)', fontWeight:500 }}> / ₦{fmt(tuitionBilled)}</span>
+                        </span>
+                      </div>
+                      <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                        <span style={{ color:'#cbd5e1', fontWeight:600 }}>PTF Levy</span>
+                        <span style={{ fontFamily:'var(--font-mono)', fontWeight:700, color:'#7dd3fc' }}>
+                          ₦{fmt(ptfCollected)}
+                          <span style={{ fontSize:'10px', color:'rgba(148,163,184,0.85)', fontWeight:500 }}> / ₦{fmt(ptfBilled)}</span>
+                        </span>
+                      </div>
+                      <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                        <span style={{ color:'#cbd5e1', fontWeight:600 }}>PACs</span>
+                        <span style={{ fontFamily:'var(--font-mono)', fontWeight:700, color:'#c4b5fd' }}>
+                          ₦{fmt(pacsCollected)}
+                          <span style={{ fontSize:'10px', color:'rgba(148,163,184,0.85)', fontWeight:500 }}> / ₦{fmt(pacsBilled)}</span>
+                        </span>
+                      </div>
+                      <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', borderTop:'1px solid rgba(148,163,184,0.2)', paddingTop:'4px', marginTop:'2px', fontSize:'11px' }}>
+                        <span style={{ color:'#94a3b8', fontWeight:700 }}>Total</span>
+                        <span style={{ fontFamily:'var(--font-mono)', fontWeight:800, color:'#f8fafc' }}>
+                          ₦{fmt(bucketTotalCollected)}
+                          <span style={{ fontSize:'10px', color:'rgba(148,163,184,0.85)', fontWeight:500 }}> / ₦{fmt(bucketTotalBilled)}</span>
+                        </span>
+                      </div>
+                    </div>
+                    <div style={{ fontSize:'10px', color:'rgba(125,211,252,0.8)', marginTop:'6px' }}>
+                      {isOnline ? 'Paystack collections by bucket (T+1 payout)' : 'All ledger payments (Online + Manual)'}
+                    </div>
                   </div>
-                  <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
-                    <span style={{ color:'#cbd5e1', fontWeight:600 }}>PTF Levy</span>
-                    <span style={{ fontFamily:'var(--font-mono)', fontWeight:700, color:'#7dd3fc' }}>
-                      ₦{fmt(dbSummary?.bucket_breakdown?.ptf?.collected || 0)}
-                      <span style={{ fontSize:'10px', color:'rgba(148,163,184,0.85)', fontWeight:500 }}> / ₦{fmt(dbSummary?.bucket_breakdown?.ptf?.billed || 0)}</span>
-                    </span>
-                  </div>
-                  <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
-                    <span style={{ color:'#cbd5e1', fontWeight:600 }}>PACs</span>
-                    <span style={{ fontFamily:'var(--font-mono)', fontWeight:700, color:'#c4b5fd' }}>
-                      ₦{fmt(dbSummary?.bucket_breakdown?.pacs?.collected || 0)}
-                      <span style={{ fontSize:'10px', color:'rgba(148,163,184,0.85)', fontWeight:500 }}> / ₦{fmt(dbSummary?.bucket_breakdown?.pacs?.billed || 0)}</span>
-                    </span>
-                  </div>
-                </div>
-                <div style={{ fontSize:'10px', color:'rgba(125,211,252,0.8)', marginTop:'6px' }}>
-                  Settled to Main Account for owner disbursement
-                </div>
-              </div>
+                );
+              })()}
             </div>
 
             {/* Quick Navigation Cards */}
