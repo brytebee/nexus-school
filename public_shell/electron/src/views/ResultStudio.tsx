@@ -519,6 +519,29 @@ export function ResultStudio() {
     if (!liveTermConfig?.resumption_date) missingTermDates.push("Next Term Resumption Date");
     const isTermSetupComplete = missingTermDates.length === 0;
 
+    // 4. Subject Registration Confirmation Preflight
+    let subjectPreflight: {
+      confirmedStudents: number;
+      unconfirmedStudents: number;
+      unregisteredScoreConflicts: number;
+      requireConfirmationBeforePublish: boolean;
+    } | null = null;
+    try {
+      if ((window as any).electronAPI?.getSubjectRegPreflight) {
+        const pf = await (window as any).electronAPI.getSubjectRegPreflight({
+          studentIds: students.map((s: any) => s.id),
+          academicSession: evalSession,
+          term: evalTerm,
+        });
+        if (pf?.ok) subjectPreflight = pf;
+      }
+    } catch (_) {}
+    const isBlockedBySubjectPolicy = Boolean(
+      subjectPreflight &&
+        subjectPreflight.requireConfirmationBeforePublish &&
+        (subjectPreflight.unconfirmedStudents > 0 || subjectPreflight.unregisteredScoreConflicts > 0)
+    );
+
     const Swal = (window as any).Swal;
     if (!Swal) {
       if (!isTermSetupComplete) {
@@ -596,6 +619,16 @@ export function ResultStudio() {
             </div>
           ` : ''}
 
+          ${subjectPreflight && (subjectPreflight.unconfirmedStudents > 0 || subjectPreflight.unregisteredScoreConflicts > 0) ? `
+            <div style="background:${isBlockedBySubjectPolicy ? 'rgba(239,68,68,0.12)' : 'rgba(245,158,11,0.10)'};border:1px solid ${isBlockedBySubjectPolicy ? 'rgba(239,68,68,0.38)' : 'rgba(245,158,11,0.32)'};padding:8px 12px;border-radius:6px;margin-bottom:10px;color:${isBlockedBySubjectPolicy ? '#fca5a5' : '#fde68a'}">
+              <strong>${isBlockedBySubjectPolicy ? '⛔ Subject Registration Gate:' : '📚 Subject Registration Preflight:'}</strong><br/>
+              ✅ Confirmed: <strong>${subjectPreflight.confirmedStudents}</strong> ·
+              ⏳ Unconfirmed: <strong>${subjectPreflight.unconfirmedStudents}</strong> ·
+              ⚠️ Unregistered Score Conflicts: <strong>${subjectPreflight.unregisteredScoreConflicts}</strong>
+              ${isBlockedBySubjectPolicy ? '<br/><span style="font-size:11px">School policy requires all students to be confirmed before publishing results.</span>' : ''}
+            </div>
+          ` : ''}
+
           <div style="background:rgba(99,102,241,0.1);border:1px solid rgba(99,102,241,0.3);padding:10px 12px;border-radius:6px;color:#a5b4fc">
             🚀 <strong>Ready to Publish:</strong> ${publishable.length} student(s) with completed grades.<br/>
             ${owing.length > 0 ? `<span style="display:block;margin-top:4px;font-size:11.5px;color:#94a3b8">🔒 <strong>Note:</strong> ${owing.length} student(s) with outstanding fees will be published in <em>Locked</em> status on the portal until fees are settled.</span>` : ''}
@@ -604,17 +637,19 @@ export function ResultStudio() {
           ${publishable.length === 0 ? '<p style="margin:10px 0 0;font-size:12px;color:#f87171">⚠️ No students have scores entered. Please enter grades before publishing.</p>' : ''}
         </div>
       `,
-      icon: !isTermSetupComplete ? 'warning' : publishable.length > 0 ? (owing.length > 0 || ungraded.length > 0 ? 'info' : 'success') : 'error',
+      icon: (!isTermSetupComplete || isBlockedBySubjectPolicy) ? 'warning' : publishable.length > 0 ? (owing.length > 0 || ungraded.length > 0 ? 'info' : 'success') : 'error',
       background: '#0b0f19',
       color: '#fff',
       showCancelButton: true,
-      confirmButtonColor: !isTermSetupComplete ? '#f59e0b' : publishable.length > 0 ? '#00E5FF' : '#ef4444',
+      confirmButtonColor: (!isTermSetupComplete || isBlockedBySubjectPolicy) ? '#f59e0b' : publishable.length > 0 ? '#00E5FF' : '#ef4444',
       cancelButtonColor: '#64748b',
       confirmButtonText: !isTermSetupComplete
         ? '⚙️ Configure in Term Settings'
-        : publishable.length > 0
-          ? `✅ Publish ${publishable.length} Graded Student${publishable.length !== 1 ? 's' : ''}`
-          : '❌ Cannot Proceed',
+        : isBlockedBySubjectPolicy
+          ? '⛔ Blocked — Confirm Subjects First'
+          : publishable.length > 0
+            ? `✅ Publish ${publishable.length} Graded Student${publishable.length !== 1 ? 's' : ''}`
+            : '❌ Cannot Proceed',
       cancelButtonText: 'Cancel',
       allowOutsideClick: false,
       allowEscapeKey: false,
@@ -623,6 +658,10 @@ export function ResultStudio() {
     if (result.isConfirmed) {
       if (!isTermSetupComplete) {
         window.dispatchEvent(new CustomEvent('nexus-nav', { detail: 'printhub' }));
+        return null;
+      }
+      if (isBlockedBySubjectPolicy) {
+        window.dispatchEvent(new CustomEvent('nexus-nav', { detail: 'subjects' }));
         return null;
       }
       if (publishable.length > 0) return publishable;

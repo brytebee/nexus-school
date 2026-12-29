@@ -10700,6 +10700,88 @@ ipcMain.handle("results:dispatch", async (event, payload) => {
 });
 
 // ── S8-5: Publish results to the parent portal (nexus-api) ─────────────────
+ipcMain.handle("subjects:get-preflight", async (_event, { studentIds, academicSession, term }) => {
+  try {
+    const db = database.getDb();
+    const ids = Array.isArray(studentIds) ? studentIds.filter(Boolean) : [];
+    const sess = String(academicSession || "").trim();
+    const trm = String(term || "").trim();
+
+    let requireConfirmation = false;
+    try {
+      const polRow = db.prepare("SELECT value FROM app_settings WHERE key = 'school_policies'").get();
+      if (polRow?.value) {
+        const parsed = JSON.parse(polRow.value);
+        requireConfirmation = Boolean(parsed?.subject_registration?.require_confirmation_before_publish);
+      }
+    } catch (_) {}
+
+    if (ids.length === 0) {
+      return {
+        ok: true,
+        confirmedStudents: 0,
+        unconfirmedStudents: 0,
+        unregisteredScoreConflicts: 0,
+        requireConfirmationBeforePublish: requireConfirmation,
+      };
+    }
+
+    const placeholders = ids.map(() => "?").join(",");
+    const regRows = db.prepare(`
+      SELECT student_id, subject, status, confirmed_at, academic_session, term
+      FROM student_subjects
+      WHERE student_id IN (${placeholders})
+    `).all(...ids);
+
+    const scoreRows = db.prepare(`
+      SELECT DISTINCT student_id, subject
+      FROM student_records
+      WHERE student_id IN (${placeholders})
+        AND academic_session = ?
+        AND term = ?
+    `).all(...ids, sess, trm);
+
+    const regsByStu = new Map();
+    for (const r of regRows) {
+      if (r.academic_session && sess && r.academic_session !== sess) continue;
+      if (r.term && trm && r.term !== trm) continue;
+      const list = regsByStu.get(r.student_id) || [];
+      list.push(r);
+      regsByStu.set(r.student_id, list);
+    }
+
+    let confirmedStudents = 0;
+    let unconfirmedStudents = 0;
+    for (const sid of ids) {
+      const active = (regsByStu.get(sid) || []).filter((r) => !r.status || r.status === "registered");
+      if (active.length > 0 && active.every((r) => Boolean(r.confirmed_at))) {
+        confirmedStudents += 1;
+      } else {
+        unconfirmedStudents += 1;
+      }
+    }
+
+    let unregisteredScoreConflicts = 0;
+    for (const s of scoreRows) {
+      const normSubj = String(s.subject || "").trim().toLowerCase();
+      const hasReg = (regsByStu.get(s.student_id) || []).some(
+        (r) => (!r.status || r.status === "registered") && String(r.subject || "").trim().toLowerCase() === normSubj
+      );
+      if (!hasReg) unregisteredScoreConflicts += 1;
+    }
+
+    return {
+      ok: true,
+      confirmedStudents,
+      unconfirmedStudents,
+      unregisteredScoreConflicts,
+      requireConfirmationBeforePublish: requireConfirmation,
+    };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
 ipcMain.handle("results:publish", async (event, { term, academicSession, studentIds, forceRecompile, templateId }) => {
   try {
     // Phase 3: Portal publishing available to all tiers

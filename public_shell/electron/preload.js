@@ -94,6 +94,7 @@ const nexusAPI = {
     getTermConfig:      ()       => ipcRenderer.invoke('get-term-config'),
     saveTermConfig:     (data)   => ipcRenderer.invoke('save-term-config', data),
     getTermCalendar:    (params) => ipcRenderer.invoke('get-term-calendar', params),
+    getSubjectRegPreflight: (params) => ipcRenderer.invoke('subjects:get-preflight', params),
     listDepartmentManagers:   ()          => ipcRenderer.invoke('department-managers:list'),
     saveDepartmentManager:   (data)      => ipcRenderer.invoke('department-managers:save', data),
     deleteDepartmentManager: (params)    => ipcRenderer.invoke('department-managers:delete', params),

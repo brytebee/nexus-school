@@ -3717,6 +3717,137 @@ async function dispatchSyncPackage(payload, options = {}) {
 /**
  * 3. Full 2-Way Sync Loop Cycle
  */
+async function syncStudentSubjectsWithWebsite() {
+  const db = database.getDb();
+  const websiteUrl = getWebsiteUrl(db);
+  const schoolId = getSchoolId(db);
+  if (!websiteUrl || !schoolId) return { ok: false, skipped: true };
+
+  const termConfig = getActiveTermConfig(db) || {};
+  const activeSession = termConfig.academic_session || '2026/2027';
+  const activeTerm = termConfig.term || 'First Term';
+
+  let syncToken = '';
+  try {
+    const row = db.prepare("SELECT value FROM app_settings WHERE key = 'sync_token'").get();
+    syncToken = row?.value || '';
+  } catch (_) {}
+
+  let lastPullIso = null;
+  try {
+    const row = db.prepare("SELECT value FROM app_settings WHERE key = 'student_subjects_last_sync'").get();
+    lastPullIso = row?.value || null;
+  } catch (_) {}
+
+  let localRows = [];
+  try {
+    localRows = db.prepare(`
+      SELECT student_id, subject, academic_session, term, status, confirmed_by, confirmed_by_role, confirmed_at, updated_at
+      FROM student_subjects
+    `).all();
+  } catch (_) {
+    return { ok: false, skipped: true };
+  }
+
+  const res = await fetch(`${websiteUrl}/api/sync/student-subjects`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(syncToken ? { 'x-nexus-sync-token': syncToken } : {}),
+    },
+    body: JSON.stringify({
+      schoolCloudId: schoolId,
+      academicSession: activeSession,
+      term: activeTerm,
+      since: lastPullIso,
+      rows: localRows.map((r) => ({
+        student_id: r.student_id,
+        academic_session: r.academic_session || activeSession,
+        term: r.term || activeTerm,
+        subject: r.subject,
+        status: r.status || 'registered',
+        confirmed_by: r.confirmed_by || null,
+        confirmed_by_role: r.confirmed_by_role || null,
+        confirmed_at: r.confirmed_at || null,
+        updated_at: r.updated_at || null,
+      })),
+    }),
+    signal: AbortSignal.timeout(20_000),
+  });
+
+  if (!res.ok) {
+    throw new Error(`student-subjects sync HTTP ${res.status}`);
+  }
+
+  const data = await res.json();
+  const pulled = Array.isArray(data?.rows) ? data.rows : [];
+  if (pulled.length > 0) {
+    const getLocal = db.prepare(
+      'SELECT id, updated_at, confirmed_at FROM student_subjects WHERE student_id = ? AND subject = ?'
+    );
+    const updateLocal = db.prepare(`
+      UPDATE student_subjects
+      SET academic_session = ?, term = ?, status = ?, confirmed_by = ?, confirmed_by_role = ?, confirmed_at = ?, updated_at = ?
+      WHERE id = ?
+    `);
+    const insertLocal = db.prepare(`
+      INSERT INTO student_subjects (student_id, subject, academic_session, term, status, confirmed_by, confirmed_by_role, confirmed_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    const applyTx = db.transaction(() => {
+      for (const r of pulled) {
+        if (!r?.student_id || !r?.subject) continue;
+        const local = getLocal.get(r.student_id, r.subject);
+        const incomingMs = r.updated_at ? Date.parse(r.updated_at) : 0;
+        const localMs = local?.updated_at ? Date.parse(local.updated_at) : 0;
+        const shouldApply =
+          !local ||
+          incomingMs > localMs ||
+          (incomingMs === localMs && Boolean(r.confirmed_at) && !local.confirmed_at);
+        if (!shouldApply) continue;
+
+        if (local) {
+          updateLocal.run(
+            r.academic_session || activeSession,
+            r.term || activeTerm,
+            r.status || 'registered',
+            r.confirmed_by || null,
+            r.confirmed_by_role || null,
+            r.confirmed_at || null,
+            r.updated_at || new Date().toISOString(),
+            local.id
+          );
+        } else {
+          insertLocal.run(
+            r.student_id,
+            r.subject,
+            r.academic_session || activeSession,
+            r.term || activeTerm,
+            r.status || 'registered',
+            r.confirmed_by || null,
+            r.confirmed_by_role || null,
+            r.confirmed_at || null,
+            r.updated_at || new Date().toISOString()
+          );
+        }
+      }
+    });
+    applyTx();
+  }
+
+  if (data?.serverTime) {
+    try {
+      db.prepare(`
+        INSERT INTO app_settings (key, value) VALUES ('student_subjects_last_sync', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      `).run(data.serverTime);
+    } catch (_) {}
+  }
+
+  return { ok: true, applied: data?.applied || 0, pulled: pulled.length };
+}
+
 async function performSyncCycle() {
   if (isSyncing) return;
   isSyncing = true;
@@ -3752,6 +3883,13 @@ async function performSyncCycle() {
       await pullStaffGradesFromWebsite();
     } catch (pullErr) {
       console.warn("[Sync Worker] Staff data pull error (non-fatal):", pullErr.message);
+    }
+
+    // 2e. Bidirectional student subject registration confirmation sync (LWW)
+    try {
+      await syncStudentSubjectsWithWebsite();
+    } catch (subjErr) {
+      console.warn("[Sync Worker] Student subjects sync error (non-fatal):", subjErr.message);
     }
 
     // 3. Outbound push third: push fresh local state (including newly reconciled balances)
