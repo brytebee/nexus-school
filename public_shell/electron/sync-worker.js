@@ -619,6 +619,44 @@ async function pushSchoolDelta() {
     } catch (_) {}
   }
 
+  // Delta/hash student push: send only changed students on 2-min ticks; force full reconciliation every 24h.
+  const FULL_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000;
+  let prevHashes = {};
+  let lastFullPushMs = 0;
+  try {
+    const hashRow = db.prepare("SELECT value FROM app_settings WHERE key = 'sync_student_hashes'").get();
+    if (hashRow?.value) prevHashes = JSON.parse(hashRow.value) || {};
+  } catch (_) {}
+  try {
+    const fullRow = db.prepare("SELECT value FROM app_settings WHERE key = 'sync_last_full_students_push'").get();
+    if (fullRow?.value) lastFullPushMs = Date.parse(fullRow.value) || 0;
+  } catch (_) {}
+
+  const forceFullStudents =
+    !lastFullPushMs ||
+    Date.now() - lastFullPushMs >= FULL_SYNC_INTERVAL_MS ||
+    Object.keys(prevHashes).length === 0;
+
+  const nextHashes = {};
+  const changedStudentsPayload = [];
+  const activeStudentIds = [];
+  let maxGlobalAttendanceDays = 0;
+
+  for (const st of studentPayload) {
+    activeStudentIds.push(st.id);
+    const gt = Number(st?.attendance_stats?.global_total || st?.attendance_stats?.total || 0);
+    if (gt > maxGlobalAttendanceDays && gt <= 250) maxGlobalAttendanceDays = gt;
+
+    const hash = crypto
+      .createHash("sha1")
+      .update(JSON.stringify(st))
+      .digest("hex");
+    nextHashes[st.id] = hash;
+    if (forceFullStudents || prevHashes[st.id] !== hash) {
+      changedStudentsPayload.push(st);
+    }
+  }
+
   const syncToken = getSyncToken(db);
   const url = `${getApiBase()}/api/sync/push`;
   const response = await fetch(url, {
@@ -630,7 +668,10 @@ async function pushSchoolDelta() {
     body: JSON.stringify({
       school_id: schoolId,
       delta: {
-        students: studentPayload,
+        students: changedStudentsPayload,
+        students_is_delta: !forceFullStudents,
+        active_student_ids: activeStudentIds,
+        ...(maxGlobalAttendanceDays > 0 ? { global_attendance_days: maxGlobalAttendanceDays } : {}),
         news: newsPayload,
         policies: policiesPayload,
         fee_settings: feeSettingsPayload,
@@ -654,6 +695,18 @@ async function pushSchoolDelta() {
   if (!response.ok || !json.ok) {
     throw new Error(json.error || `Sync push failed with HTTP ${response.status}`);
   }
+
+  // Persist student hashes only after server acknowledges HTTP 200 ok
+  try {
+    db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('sync_student_hashes', ?)").run(
+      JSON.stringify(nextHashes)
+    );
+    if (forceFullStudents) {
+      db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('sync_last_full_students_push', ?)").run(
+        new Date().toISOString()
+      );
+    }
+  } catch (_) {}
 
   if (json.slug_warning) {
     console.warn(`[Sync Worker] ${json.slug_warning}`);
