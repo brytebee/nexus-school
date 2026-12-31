@@ -10739,13 +10739,35 @@ ipcMain.handle("subjects:get-preflight", async (_event, { studentIds, academicSe
       WHERE student_id IN (${placeholders})
     `).all(...ids);
 
-    const scoreRows = db.prepare(`
+    const stdScoreRows = db.prepare(`
       SELECT DISTINCT student_id, subject
       FROM student_records
       WHERE student_id IN (${placeholders})
         AND academic_session = ?
         AND term = ?
     `).all(...ids, sess, trm);
+
+    let ilsScoreRows = [];
+    try {
+      ilsScoreRows = db.prepare(`
+        SELECT DISTINCT student_id, subject
+        FROM ils_records
+        WHERE student_id IN (${placeholders})
+          AND academic_session = ?
+          AND term = ?
+      `).all(...ids, sess, trm);
+    } catch (_) {}
+
+    const scoreKeySet = new Set();
+    const scoreRows = [];
+    for (const row of [...stdScoreRows, ...ilsScoreRows]) {
+      const subj = String(row.subject || "").trim();
+      if (!row.student_id || !subj) continue;
+      const key = `${row.student_id}::${subj.toLowerCase()}`;
+      if (scoreKeySet.has(key)) continue;
+      scoreKeySet.add(key);
+      scoreRows.push({ student_id: row.student_id, subject: subj });
+    }
 
     const regsByStu = new Map();
     for (const r of regRows) {

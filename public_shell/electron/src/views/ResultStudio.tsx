@@ -645,7 +645,7 @@ export function ResultStudio() {
               ✅ Confirmed: <strong>${subjectPreflight.confirmedStudents}</strong> ·
               ⏳ Unconfirmed: <strong>${subjectPreflight.unconfirmedStudents}</strong> ·
               ⚠️ Unregistered Score Conflicts: <strong>${subjectPreflight.unregisteredScoreConflicts}</strong>
-              ${isBlockedBySubjectPolicy ? '<br/><span style="font-size:11px">School policy requires all students to be confirmed before publishing results.</span>' : ''}
+              ${isBlockedBySubjectPolicy ? '<br/><span style="font-size:11px">School policy requires all students to be confirmed before publishing. Complete sign-off on the School Website (Subject Registration) and sync.</span>' : ''}
             </div>
           ` : ''}
 
@@ -693,7 +693,6 @@ export function ResultStudio() {
         return null;
       }
       if (isBlockedBySubjectPolicy) {
-        window.dispatchEvent(new CustomEvent('nexus-nav', { detail: 'subjects' }));
         return null;
       }
       if (isBlockedByGradePolicy) {
