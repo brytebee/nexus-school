@@ -1,3 +1,24 @@
+## What's New in v1.2.19
+
+This release completes the **Subject Registration Confirmation Workflow, Per-Student Dynamic Grade Confirmation & Result Studio Publish Gates, PIN-Gated Self-Onboarding Guide, Arrears & Receipt Hardening, and Delta Sync Scale Upgrades**.
+
+### ✅ Per-Student Dynamic Grade Confirmation & Publish Gate
+- **Dynamic Score Verification**: Admins, Form Masters, and Subject Teachers (controlled by Super Admin policy) can now inspect and sign off actual entered scores per student before publishing — rendering **ACE/ILS PAC chips** (with pass/fail + average), **single-grade badges** (Early Years), or **dynamic CA1/CA2/Assignment/Exam/Total** breakdowns directly from DB records.
+- **Snapshot-Based Edit Detection**: Any score or PAC edited after sign-off is automatically flagged **Changed After Confirm** via canonical score snapshots.
+- **Desktop Preflight & Gate (`ResultStudio.tsx` & `main.js`)**: Unions both `student_records` and `ils_records` inside `subjects:get-preflight`, displaying Confirmed, Unconfirmed, and Needs Revision counts in the Pre-Publish Audit modal and strictly blocking publish when required by policy.
+- **Bidirectional LWW Sync**: Added SQLite `student_grade_confirmations` table (`@nexus/engine@1.0.52`) and LWW sync cycle in `sync-worker.js`.
+
+### 📚 Subject Registration Confirmation & Scale Hardening
+- **Term-Scoped `student_subjects` Sync**: Bidirectional LWW sync keeps registered subjects aligned between Desktop and the School Website Admin/Staff portals.
+- **SHA-1 Delta Student Push**: Switched the 2-minute sync worker push from full-roster uploads to SHA-1 delta sync with daily full reconciliation.
+- **Commercial & Settlement Integrity**: Fixed same-family DVA retry matching, aligned net-school-credit receipt generation, kept fixed PTF Levy/PACs billed amounts exact, and enforced term-scoped manual-settlement unlock guards.
+
+### 🧭 Self-Onboarding Guide & Finance Search Improvements
+- **PIN-Gated Setup Portal**: Added private, revocable self-setup guide documentation (`docs/guides/31-school-self-onboarding-guide.md`) and `sch.nexusos.com.ng/setup-your-school` covering **Connect Cloud School** and end-to-end launch steps.
+- **Finance Arrears Search (`@nexus/engine@1.0.52`)**: Added searchable `StudentSearchPicker` inside the Finance arrears modal (48/48 engine unit tests passing).
+
+---
+
 ## What's New in v1.2.18
 
 This release delivers the **Analytics & Archive Hub, Closed-Term Immutability Engine, Single Canonical Active Period Sync (fixing First/Second Term drift), Website-Only Official Documents with Individual PINs & QR Verification, Unified Prior Arrears, and Full Tier-Gate Retirement**.
