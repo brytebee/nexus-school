@@ -3901,6 +3901,148 @@ async function syncStudentSubjectsWithWebsite() {
   return { ok: true, applied: data?.applied || 0, pulled: pulled.length };
 }
 
+async function syncGradeConfirmationsWithWebsite() {
+  const { schoolId, websiteUrl } = getConfig();
+  if (!schoolId || !websiteUrl) return { ok: false, skipped: true };
+
+  const db = database.getDb();
+  let activeSession = '';
+  let activeTerm = '';
+  try {
+    const cfg = db.prepare("SELECT academic_session, term FROM school_term_config WHERE id = 1").get();
+    activeSession = cfg?.academic_session || '';
+    activeTerm = cfg?.term || '';
+  } catch (_) {}
+
+  let syncToken = '';
+  try {
+    const row = db.prepare("SELECT value FROM app_settings WHERE key = 'sync_token'").get();
+    syncToken = row?.value || '';
+  } catch (_) {}
+
+  let lastPullIso = null;
+  try {
+    const row = db.prepare("SELECT value FROM app_settings WHERE key = 'grade_confirmations_last_sync'").get();
+    lastPullIso = row?.value || null;
+  } catch (_) {}
+
+  let localRows = [];
+  try {
+    localRows = db.prepare(`
+      SELECT student_id, academic_session, term, subject, status, note, score_snapshot, confirmed_by, confirmed_by_role, confirmed_at, updated_at
+      FROM student_grade_confirmations
+    `).all();
+  } catch (_) {
+    return { ok: false, skipped: true };
+  }
+
+  const res = await fetch(`${websiteUrl}/api/sync/grade-confirmations`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(syncToken ? { 'x-nexus-sync-token': syncToken } : {}),
+    },
+    body: JSON.stringify({
+      schoolCloudId: schoolId,
+      academicSession: activeSession,
+      term: activeTerm,
+      since: lastPullIso,
+      studentRows: localRows.map((r) => ({
+        student_id: r.student_id,
+        academic_session: r.academic_session || activeSession,
+        term: r.term || activeTerm,
+        subject: r.subject,
+        status: r.status || 'pending',
+        note: r.note || null,
+        score_snapshot: r.score_snapshot || null,
+        confirmed_by: r.confirmed_by || null,
+        confirmed_by_role: r.confirmed_by_role || null,
+        confirmed_at: r.confirmed_at || null,
+        updated_at: r.updated_at || null,
+      })),
+    }),
+    signal: AbortSignal.timeout(20_000),
+  });
+
+  if (!res.ok) {
+    throw new Error(`grade-confirmations sync HTTP ${res.status}`);
+  }
+
+  const data = await res.json();
+  const pulled = Array.isArray(data?.studentRows) ? data.studentRows : [];
+  if (pulled.length > 0) {
+    const getLocal = db.prepare(`
+      SELECT id, status, confirmed_at, updated_at
+      FROM student_grade_confirmations
+      WHERE student_id = ? AND academic_session = ? AND term = ? AND subject = ?
+    `);
+    const updateLocal = db.prepare(`
+      UPDATE student_grade_confirmations
+      SET status = ?, note = ?, score_snapshot = ?, confirmed_by = ?, confirmed_by_role = ?, confirmed_at = ?, updated_at = ?
+      WHERE id = ?
+    `);
+    const insertLocal = db.prepare(`
+      INSERT INTO student_grade_confirmations (student_id, academic_session, term, subject, status, note, score_snapshot, confirmed_by, confirmed_by_role, confirmed_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    const applyTx = db.transaction(() => {
+      for (const r of pulled) {
+        if (!r?.student_id || !r?.subject) continue;
+        const sess = r.academic_session || activeSession;
+        const trm = r.term || activeTerm;
+        const local = getLocal.get(r.student_id, sess, trm, r.subject);
+        const incomingMs = r.updated_at ? Date.parse(r.updated_at) : 0;
+        const localMs = local?.updated_at ? Date.parse(local.updated_at) : 0;
+        const shouldApply =
+          !local ||
+          incomingMs > localMs ||
+          (incomingMs === localMs && r.status === 'confirmed' && local.status !== 'confirmed');
+        if (!shouldApply) continue;
+
+        if (local) {
+          updateLocal.run(
+            r.status || 'pending',
+            r.note || null,
+            r.score_snapshot || null,
+            r.confirmed_by || null,
+            r.confirmed_by_role || null,
+            r.confirmed_at || null,
+            r.updated_at || new Date().toISOString(),
+            local.id
+          );
+        } else {
+          insertLocal.run(
+            r.student_id,
+            sess,
+            trm,
+            r.subject,
+            r.status || 'pending',
+            r.note || null,
+            r.score_snapshot || null,
+            r.confirmed_by || null,
+            r.confirmed_by_role || null,
+            r.confirmed_at || null,
+            r.updated_at || new Date().toISOString()
+          );
+        }
+      }
+    });
+    applyTx();
+  }
+
+  if (data?.serverTime) {
+    try {
+      db.prepare(`
+        INSERT INTO app_settings (key, value) VALUES ('grade_confirmations_last_sync', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      `).run(data.serverTime);
+    } catch (_) {}
+  }
+
+  return { ok: true, applied: data?.applied || 0, pulled: pulled.length };
+}
+
 async function performSyncCycle() {
   if (isSyncing) return;
   isSyncing = true;
@@ -3943,6 +4085,13 @@ async function performSyncCycle() {
       await syncStudentSubjectsWithWebsite();
     } catch (subjErr) {
       console.warn("[Sync Worker] Student subjects sync error (non-fatal):", subjErr.message);
+    }
+
+    // 2f. Bidirectional grade confirmation sign-off sync (LWW)
+    try {
+      await syncGradeConfirmationsWithWebsite();
+    } catch (gcErr) {
+      console.warn("[Sync Worker] Grade confirmations sync error (non-fatal):", gcErr.message);
     }
 
     // 3. Outbound push third: push fresh local state (including newly reconciled balances)

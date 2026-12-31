@@ -10708,11 +10708,13 @@ ipcMain.handle("subjects:get-preflight", async (_event, { studentIds, academicSe
     const trm = String(term || "").trim();
 
     let requireConfirmation = false;
+    let requireGradeConfirmation = false;
     try {
       const polRow = db.prepare("SELECT value FROM app_settings WHERE key = 'school_policies'").get();
       if (polRow?.value) {
         const parsed = JSON.parse(polRow.value);
         requireConfirmation = Boolean(parsed?.subject_registration?.require_confirmation_before_publish);
+        requireGradeConfirmation = Boolean(parsed?.grade_confirmation?.require_confirmation_before_publish);
       }
     } catch (_) {}
 
@@ -10723,6 +10725,10 @@ ipcMain.handle("subjects:get-preflight", async (_event, { studentIds, academicSe
         unconfirmedStudents: 0,
         unregisteredScoreConflicts: 0,
         requireConfirmationBeforePublish: requireConfirmation,
+        confirmedGradeSheets: 0,
+        unconfirmedGradeSheets: 0,
+        needsRevisionGradeSheets: 0,
+        requireGradeConfirmationBeforePublish: requireGradeConfirmation,
       };
     }
 
@@ -10770,12 +10776,38 @@ ipcMain.handle("subjects:get-preflight", async (_event, { studentIds, academicSe
       if (!hasReg) unregisteredScoreConflicts += 1;
     }
 
+    let confirmedGradeSheets = 0;
+    let unconfirmedGradeSheets = 0;
+    let needsRevisionGradeSheets = 0;
+    try {
+      const confRows = db.prepare(`
+        SELECT student_id, subject, status
+        FROM student_grade_confirmations
+        WHERE student_id IN (${placeholders}) AND academic_session = ? AND term = ?
+      `).all(...ids, sess, trm);
+      const confMap = new Map();
+      for (const c of confRows) {
+        confMap.set(`${c.student_id}::${String(c.subject || "").trim().toLowerCase()}`, c.status);
+      }
+      for (const s of scoreRows) {
+        const key = `${s.student_id}::${String(s.subject || "").trim().toLowerCase()}`;
+        const st = confMap.get(key) || "pending";
+        if (st === "confirmed") confirmedGradeSheets += 1;
+        else if (st === "needs_revision") needsRevisionGradeSheets += 1;
+        else unconfirmedGradeSheets += 1;
+      }
+    } catch (_) {}
+
     return {
       ok: true,
       confirmedStudents,
       unconfirmedStudents,
       unregisteredScoreConflicts,
       requireConfirmationBeforePublish: requireConfirmation,
+      confirmedGradeSheets,
+      unconfirmedGradeSheets,
+      needsRevisionGradeSheets,
+      requireGradeConfirmationBeforePublish: requireGradeConfirmation,
     };
   } catch (err) {
     return { ok: false, error: err.message };
