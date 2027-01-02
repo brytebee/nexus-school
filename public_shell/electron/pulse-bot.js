@@ -12,6 +12,9 @@ const QRCode = require("qrcode");
 const paystackService = require("./paystack-service");
 const { calculatePaystackCharge, calculatePaymentBreakdown, getHostedCheckoutSplitParams, formatNaira } = require("./src/lib/paystackUtils");
 const { buildClassCandidates } = require("./src/lib/fee-calculator");
+const { BotLoopGuard } = require("./src/lib/botLoopGuard");
+
+const localLoopGuard = new BotLoopGuard();
 
 // Suppress Puppeteer "Execution context was destroyed" noise that fires
 // when WhatsApp LOGOUT causes a page navigation mid-inject. This is expected
@@ -1697,6 +1700,7 @@ async function handleMessage(msg) {
   const originalReply = msg.reply.bind(msg);
   msg.reply = async function(replyText, ...args) {
     const response = await originalReply(replyText, ...args);
+    localLoopGuard.recordOutgoing("local", matchable);
     try {
       const db = database.getDb();
       const res = db.prepare(`
@@ -1803,6 +1807,28 @@ async function handleMessage(msg) {
   if (_cloudBotActive) {
     console.log(`[Pulse Bot] Cloud bot is active — skipping local reply for ${matchable}`);
     return;
+  }
+
+  // ── Bot-to-bot loop breaker (prevents infinite automated reply loops) ──────
+  if (text) {
+    const localDb = database.getDb();
+    const matchedStudents = findStudentsByPhone(localDb, matchable);
+    const loopDecision = localLoopGuard.checkIncoming({
+      schoolId: "local",
+      senderPhone: matchable,
+      text,
+      isRegistered: Boolean(matchedStudents?.length),
+    });
+    if (loopDecision.action === "drop") {
+      console.warn(`[Pulse Bot] Loop suppressed for ...${matchable.slice(-4)} (${loopDecision.reason})`);
+      return;
+    }
+    if (loopDecision.action === "pause_notice") {
+      console.warn(`[Pulse Bot] Loop paused for ...${matchable.slice(-4)} (${loopDecision.reason})`);
+      clearSession(matchable);
+      await msg.reply(loopDecision.reply);
+      return;
+    }
   }
 
   // ── Any non-numeric input OR new session → evaluate intent or show main menu ─
